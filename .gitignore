@@ -38,6 +38,9 @@ yarn-error.log*
 .DS_Store
 *.pem
 
+# --- Isolated worktrees for in-progress feature work ---
+.worktrees/
+
 # --- Claude Code local tooling: downloaded/compiled, not authored here.
 # Re-fetched by `npx impeccable install` if needed; keeping the ~18MB
 # platform binary + generated data + minified bundles out of history.
