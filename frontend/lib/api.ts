@@ -679,3 +679,49 @@ export function reportPdfUrl(datasetId: string): string {
 export function reportDocxUrl(datasetId: string): string {
   return `${API_BASE_URL}/datasets/${encodeURIComponent(datasetId)}/report/docx`;
 }
+
+// ---------------------------------------------------------------------------
+// Module 8 — What-If
+// ---------------------------------------------------------------------------
+
+export interface WhatIfResult {
+  dataset_id: string;
+  problem_type: "classification" | "regression";
+  target: string;
+  hypothesis: string;
+  executed: boolean;
+  action_taken: string;
+  baseline_metric: number | null;
+  new_metric: number | null;
+  delta: number | null;
+  narrative: string;
+}
+
+/** `POST /datasets/{id}/whatif` — interpret and (if executable) run a
+ * natural-language hypothesis. Provider-gated (503 if unavailable). */
+export async function runWhatIf(
+  datasetId: string,
+  hypothesis: string,
+): Promise<WhatIfResult> {
+  return request<WhatIfResult>(
+    `/datasets/${encodeURIComponent(datasetId)}/whatif`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ hypothesis }),
+    },
+  );
+}
+
+/** `GET /datasets/{id}/whatif` — the cached result, or `null` if nothing
+ * has been tried yet (backend 404s). */
+export async function getWhatIf(
+  datasetId: string,
+): Promise<WhatIfResult | null> {
+  const res = await fetch(
+    `${API_BASE_URL}/datasets/${encodeURIComponent(datasetId)}/whatif`,
+  );
+  if (res.status === 404) return null;
+  if (!res.ok) throw new ApiError(res.status, await extractDetail(res));
+  return (await res.json()) as WhatIfResult;
+}
