@@ -189,6 +189,31 @@ def test_render_whatif_renders_each_experiment():
     assert "+0.22" in s.body_markdown
 
 
+def test_render_whatif_section_renders_real_cached_result():
+    """Task 3.2: confirm render_whatif_section needs zero changes to render
+    the exact shape Task 3.1's router writes via save_artifact(dataset_id,
+    "whatif", {"experiments": [...]}) — no stub, real data."""
+    from app.agents.report import render_whatif_section
+
+    artifact = {
+        "experiments": [{
+            "question": "What if I dropped tenure_months?",
+            "summary": "Dropping tenure_months improved f1_macro slightly.",
+            "deltas": [{"label": "dropped tenure_months and retrained", "change": "0.69 -> 0.74 (+0.05)"}],
+        }],
+    }
+    section = render_whatif_section(artifact)
+    assert section.status == "ok"
+    assert "What if I dropped tenure_months?" in section.body_markdown
+    assert "0.69 -> 0.74" in section.body_markdown
+
+
+def test_render_whatif_section_not_run_when_no_artifact():
+    from app.agents.report import render_whatif_section
+    section = render_whatif_section(None)
+    assert section.status == "not_run"
+
+
 def test_final_report_round_trips():
     fr = FinalReport(
         dataset_id="ds-1",
