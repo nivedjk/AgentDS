@@ -34,6 +34,19 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
+from app.agents._model_reuse import ModelReuseError, score_best_pipeline
+from app.agents.cleaning import (
+    apply_drop_column,
+    apply_encode_column,
+    apply_flag_outliers,
+    apply_impute,
+    apply_remove_duplicates,
+    apply_scale_column,
+)
+from app.agents.recommendation import get_catalog_entry
+from app.agents.training import TrainingError, run_training
+from app.storage.dataset_store import save_dataset
+
 MODEL = "claude-sonnet-5"
 MAX_TOOL_CALLS = 6  # spec section 4 - does not count get_pipeline_state
 
@@ -208,3 +221,123 @@ SYSTEM_PROMPT = (
     "honestly unable to do something is the correct answer far more often "
     "than inventing a plausible-sounding mapping."
 )
+
+
+# ---------------------------------------------------------------------------
+# Real execution
+# ---------------------------------------------------------------------------
+
+_CLEANING_DISPATCH = {
+    "impute": lambda df, a: apply_impute(df, a["column"], a["strategy"], a.get("constant_value")),
+    "drop_column": lambda df, a: apply_drop_column(df, a["column"]),
+    "remove_duplicates": lambda df, a: apply_remove_duplicates(df),
+    "flag_outliers": lambda df, a: apply_flag_outliers(df, a["column"], a["outlier_method"], a["outlier_action"]),
+    "encode": lambda df, a: apply_encode_column(df, a["column"], a["encode_method"]),
+    "scale": lambda df, a: apply_scale_column(df, a["column"], a["scale_method"]),
+}
+
+_REQUIRED_EXTRA = {
+    "impute": ["strategy"],
+    "drop_column": [],
+    "remove_duplicates": [],
+    "flag_outliers": ["outlier_method", "outlier_action"],
+    "encode": ["encode_method"],
+    "scale": ["scale_method"],
+}
+
+
+class ToolExecutionError(Exception):
+    """A recoverable tool-call failure - fed back to the LLM as an
+    ``is_error`` tool result, never raised out of the agent loop."""
+
+
+def exec_get_pipeline_state(state: Any) -> dict[str, Any]:
+    """Read-only pipeline snapshot. Freshens ``best_score`` via
+    ``score_best_pipeline`` (a real re-scored test-set metric, not the
+    possibly-stale cached value) when a persisted best model is loadable;
+    falls back to the cached sidecar values otherwise. Expensive (a full
+    CV re-fit) - called once per invocation, never looped internally."""
+    training = state.training or {}
+    cleaning = state.cleaning or {}
+
+    best_model = training.get("best_model")
+    primary_metric = training.get("primary_metric")
+    best_score = training.get("best_score")
+    if best_model:
+        try:
+            best_score, primary_metric = score_best_pipeline(training, state.df)
+        except ModelReuseError:
+            pass  # fall back to the cached sidecar values
+
+    return {
+        "dataset_id": state.dataset_id,
+        "problem_type": state.understanding.get("problem_type"),
+        "target": state.understanding.get("target_candidate"),
+        "has_cleaned_dataset": bool(cleaning.get("cleaned_dataset_id")),
+        "cleaning_steps_so_far": [s.get("tool") for s in cleaning.get("steps", [])],
+        "best_model": best_model,
+        "primary_metric": primary_metric,
+        "best_score": best_score,
+        "current_columns": list(state.df.columns),
+    }
+
+
+def exec_rerun_cleaning_step(state: Any, args: dict[str, Any]) -> dict[str, Any]:
+    action = args.get("action")
+    if action not in _CLEANING_DISPATCH:
+        raise ToolExecutionError(f"Unknown action {action!r}. Valid: {sorted(_CLEANING_DISPATCH)}")
+    missing = [f for f in _REQUIRED_EXTRA[action] if f not in args]
+    if missing:
+        raise ToolExecutionError(f"action={action!r} requires {missing}")
+    if action != "remove_duplicates" and args.get("column") not in state.df.columns:
+        raise ToolExecutionError(
+            f"Column {args.get('column')!r} not in current dataset. "
+            f"Available: {list(state.df.columns)}"
+        )
+    new_df, result = _CLEANING_DISPATCH[action](state.df, args)
+    state.df = new_df
+
+    steps = getattr(state, "cleaning_steps_taken", None)
+    if steps is None:
+        steps = []
+        state.cleaning_steps_taken = steps
+    steps.append({"action": action, "args": args, "result": result})
+
+    cleaned_dataset_id = save_dataset(
+        f"{state.dataset_id}_whatif.csv", state.df.to_csv(index=False).encode()
+    )
+    return {"cleaned_dataset_id": cleaned_dataset_id, **result}
+
+
+def exec_retrain(state: Any, args: dict[str, Any]) -> dict[str, Any]:
+    candidate_model = args.get("candidate_model")
+    problem_type = state.understanding["problem_type"]
+
+    if candidate_model:
+        try:
+            entry = get_catalog_entry(problem_type, candidate_model)
+        except KeyError as exc:
+            raise ToolExecutionError(str(exc)) from exc
+        recommendation = {
+            "candidates": [{"name": entry["name"]}],
+            "primary_metric": state.recommendation.get("primary_metric") if state.recommendation else None,
+        }
+    else:
+        recommendation = state.recommendation
+
+    try:
+        report = run_training(
+            state.df.copy(), state.dataset_id, state.understanding, recommendation,
+            client=None, narrate_result=False,
+        )
+    except TrainingError as exc:
+        raise ToolExecutionError(str(exc)) from exc
+
+    result = report.model_dump()
+    state.last_retrain = result
+    return {
+        "best_model": result.get("best_model"),
+        "best_score": result.get("best_score"),
+        "primary_metric": result.get("primary_metric"),
+        "candidate_model_requested": candidate_model,
+    }
