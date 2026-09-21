@@ -7,14 +7,25 @@ Module 5's never-gated pattern, since NL interpretation has no
 deterministic fallback). 404 unknown dataset; 422 if no training report
 exists yet (nothing to reason about or compare against).
 
-If WhatIfAgent.run() raises anything unexpected after the preflight checks
-above have passed (e.g. a live LLMUnavailableError mid-loop, or a
-ValidationError building the result), it is caught here rather than left
-to surface as an unhandled 500 with a raw traceback — mid-loop provider
-failures become 503, everything else becomes 422.
+Two narrow, domain-typed failure modes from WhatIfAgent.run() are caught here,
+matching this codebase's convention of catching a specific exception type per
+router (train.py -> TrainingError, explain.py -> ExplainabilityError) rather
+than a bare `except Exception`: a live LLMUnavailableError mid-loop (the
+provider going down after the pre-flight check passed) -> 503, and a pydantic
+ValidationError building the final WhatIfResult -> 422. The latter is a real,
+documented risk (not hypothetical): WhatIfResult.problem_type is a required
+Literal["classification", "regression"] field with no default, populated from
+the understanding sidecar rather than anything WhatIfAgent validates itself,
+so a training report whose problem_type isn't literally one of those two
+values raises ValidationError deep inside .run(). Anything else .run() raises
+is a genuine bug, not a documented client-facing case, and is intentionally
+left to propagate as a real 500 rather than being silently repackaged as a
+422 (which would misrepresent a server bug as a validation error and hide it
+from 500-oriented monitoring).
 """
 
 from fastapi import APIRouter, HTTPException
+from pydantic import ValidationError
 
 from app.agents._llm_client import LLMUnavailableError, check_llm_available, get_client
 from app.agents.whatif import WhatIfAgent, WhatIfRequest, WhatIfResult
@@ -48,7 +59,7 @@ def whatif_endpoint(dataset_id: str, body: WhatIfRequest) -> WhatIfResult:
         result = agent.run(df, dataset_id, body.hypothesis, understanding, cleaning, training, recommendation)
     except LLMUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
-    except Exception as exc:  # noqa: BLE001 - never let an unexpected agent failure leak a raw traceback
+    except ValidationError as exc:
         raise HTTPException(status_code=422, detail=f"What-If analysis failed: {exc}")
 
     save_artifact(dataset_id, "whatif", {

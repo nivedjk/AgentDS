@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import io
-
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
@@ -60,7 +58,6 @@ def test_get_whatif_404_when_never_run():
 def test_post_then_get_whatif_roundtrips(monkeypatch):
     # Stub WhatIfAgent.run so this test doesn't call a real LLM.
     from app.agents.whatif import WhatIfResult
-    import app.routers.whatif as whatif_router
 
     def fake_run(self, df, dataset_id, hypothesis, understanding, cleaning, training, recommendation):
         return WhatIfResult(
@@ -83,14 +80,24 @@ def test_post_then_get_whatif_roundtrips(monkeypatch):
     assert get_resp.json()["hypothesis"] == "try SMOTE"
 
 
-def test_post_whatif_422_when_agent_run_raises_unexpectedly(monkeypatch):
-    """WhatIfResult.problem_type has no default; if WhatIfAgent.run() ever
-    raises something other than the documented 404/422/503 cases (e.g. a
-    ValidationError from an unexpected problem_type, or any other bug), the
-    router must not let it surface as an unhandled 500 with a raw
-    traceback — it should fail cleanly as a 422."""
+def test_post_whatif_422_when_agent_run_raises_validation_error(monkeypatch):
+    """WhatIfResult.problem_type is a required Literal["classification",
+    "regression"] field with no default, populated from the understanding
+    sidecar rather than anything WhatIfAgent validates itself. If a training
+    report's problem_type is ever something else, constructing WhatIfResult
+    deep inside WhatIfAgent.run() raises a pydantic ValidationError -- this
+    is the one real, documented (non-hypothetical) way .run() can fail for a
+    legitimate, non-bug reason. The router must turn that into a clean 422,
+    not let it surface as an unhandled 500."""
+    from app.agents.whatif import WhatIfResult
+
     def fake_run(self, df, dataset_id, hypothesis, understanding, cleaning, training, recommendation):
-        raise ValueError("boom")
+        # Mirrors the real failure mode: problem_type isn't literally
+        # "classification" or "regression".
+        return WhatIfResult(
+            dataset_id=dataset_id, problem_type="unclear", target="churned",
+            hypothesis=hypothesis, executed=False, action_taken="n/a", narrative="",
+        )
 
     monkeypatch.setattr("app.agents.whatif.WhatIfAgent.run", fake_run)
     monkeypatch.setattr("app.agents._llm_client.check_llm_available", lambda: None)
@@ -99,4 +106,4 @@ def test_post_whatif_422_when_agent_run_raises_unexpectedly(monkeypatch):
     dataset_id = _seed_trained_dataset()
     resp = tc.post(f"/datasets/{dataset_id}/whatif", json={"hypothesis": "x"})
     assert resp.status_code == 422
-    assert "boom" in resp.json()["detail"]
+    assert "problem_type" in resp.json()["detail"]
