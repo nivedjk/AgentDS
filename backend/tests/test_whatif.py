@@ -166,3 +166,85 @@ def test_exec_get_pipeline_state_falls_back_when_no_persisted_model(tmp_path, mo
     assert result["best_score"] == 0.5
     assert result["has_cleaned_dataset"] is False
     assert result["cleaning_steps_so_far"] == []
+
+
+# ---------------------------------------------------------------------------
+# Task 2.3 - WhatIfAgent capped agentic loop
+# ---------------------------------------------------------------------------
+
+from types import SimpleNamespace
+
+from app.agents.whatif import WhatIfAgent
+
+TRAINING_REPORT = {
+    "best_model": "logistic_regression", "best_score": 0.7, "primary_metric": "f1_macro",
+    "target": "churned", "problem_type": "classification", "feature_columns": ["age", "tenure", "charges"],
+    "stratified": True, "candidates": [],
+}
+UNDERSTANDING = {"problem_type": "classification", "target_candidate": "churned"}
+
+
+def _tool_use_block(name, tool_input, block_id):
+    return SimpleNamespace(type="tool_use", name=name, input=tool_input, id=block_id)
+
+
+def _response(stop_reason, content):
+    return SimpleNamespace(stop_reason=stop_reason, content=content)
+
+
+class FakeAnthropicClient:
+    """Stand-in for anthropic.Anthropic: returns a scripted sequence of
+    responses regardless of arguments, so no real API key is needed."""
+
+    def __init__(self, responses):
+        self._responses = list(responses)
+        self.calls = []
+        self.messages = SimpleNamespace(create=self._create)
+
+    def _create(self, **kwargs):
+        self.calls.append({**kwargs, "messages": list(kwargs["messages"])})
+        return self._responses.pop(0)
+
+
+def test_agent_run_executes_and_submits_with_real_delta(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTDS_DATA_DIR", str(tmp_path / "u"))
+    client = FakeAnthropicClient([
+        _response("tool_use", [_tool_use_block("rerun_cleaning_step",
+            {"column": "tenure", "action": "drop_column"}, "c1")]),
+        _response("tool_use", [_tool_use_block("retrain", {}, "c2")]),
+        _response("tool_use", [_tool_use_block("submit_whatif_result", {
+            "hypothesis": "drop tenure", "executed": True,
+            "action_taken": "dropped tenure and retrained",
+            "baseline_metric": 0.69, "new_metric": 0.70, "delta": 0.01,
+            "narrative": "dropping tenure changed the score slightly",
+        }, "c3")]),
+    ])
+    agent = WhatIfAgent(client=client)
+    result = agent.run(_churn_df(), "ds-1", "what if I dropped tenure", UNDERSTANDING, None, TRAINING_REPORT, None)
+    assert result.executed is True
+    assert result.new_metric is not None
+
+
+def test_agent_run_forces_submit_at_tool_call_cap(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTDS_DATA_DIR", str(tmp_path / "u"))
+    # 6 rerun_cleaning_step calls that never submit, then the forced nudge, then no submit again
+    loop_response = _response("tool_use", [_tool_use_block(
+        "rerun_cleaning_step", {"column": "age", "action": "scale", "scale_method": "standard"}, "cN",
+    )])
+    client = FakeAnthropicClient([loop_response] * 6 + [_response("end_turn", [])])
+    agent = WhatIfAgent(client=client)
+    result = agent.run(_churn_df(), "ds-1", "what if", UNDERSTANDING, None, TRAINING_REPORT, None)
+    assert result.executed is False  # deterministic fallback
+    assert "budget" in result.action_taken.lower()
+
+
+def test_agent_run_refuses_inexecutable_hypothesis_without_any_mutating_call():
+    client = FakeAnthropicClient([_response("tool_use", [_tool_use_block("submit_whatif_result", {
+        "hypothesis": "use SMOTE", "executed": False,
+        "action_taken": "SMOTE is not supported", "narrative": "no resampling tool exists",
+    }, "c1")])])
+    agent = WhatIfAgent(client=client)
+    result = agent.run(_churn_df(), "ds-1", "what if I used SMOTE", UNDERSTANDING, None, TRAINING_REPORT, None)
+    assert result.executed is False
+    assert result.baseline_metric is None
+    assert result.new_metric is None

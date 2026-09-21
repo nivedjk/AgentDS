@@ -30,10 +30,13 @@ terminal ``submit_whatif_result`` tool (Pydantic-validated via
 
 from __future__ import annotations
 
+import json
 from typing import Any, Literal
 
-from pydantic import BaseModel
+import pandas as pd
+from pydantic import BaseModel, ValidationError
 
+from app.agents._llm_client import get_client
 from app.agents._model_reuse import ModelReuseError, score_best_pipeline
 from app.agents.cleaning import (
     apply_drop_column,
@@ -341,3 +344,177 @@ def exec_retrain(state: Any, args: dict[str, Any]) -> dict[str, Any]:
         "primary_metric": result.get("primary_metric"),
         "candidate_model_requested": candidate_model,
     }
+
+
+# ---------------------------------------------------------------------------
+# Agentic loop (Claude tool use)
+# ---------------------------------------------------------------------------
+
+
+class WhatIfAgent:
+    """Drives a capped, mutating Claude tool-use loop over one dataset's
+    what-if hypothesis. Own state (``self.df``/``self.dataset_id``/
+    ``self.understanding``/``self.cleaning``/``self.training``/
+    ``self.recommendation``/``self.cleaning_steps_taken``/
+    ``self.last_retrain``) plays the role the standalone probe's
+    ``ProbeState`` played - ``exec_get_pipeline_state``/
+    ``exec_rerun_cleaning_step``/``exec_retrain`` read/mutate it directly."""
+
+    def __init__(self, client: Any | None = None):
+        self.client = client if client is not None else get_client()
+
+    def _execute_tool(self, name: str, tool_input: dict[str, Any]) -> Any:
+        if name == "get_pipeline_state":
+            return exec_get_pipeline_state(self)
+        if name == "rerun_cleaning_step":
+            return exec_rerun_cleaning_step(self, tool_input)
+        if name == "retrain":
+            return exec_retrain(self, tool_input)
+        raise ToolExecutionError(f"Unknown tool: {name}")
+
+    def run(
+        self,
+        df: pd.DataFrame,
+        dataset_id: str,
+        hypothesis: str,
+        understanding: dict,
+        cleaning: dict | None,
+        training: dict,
+        recommendation: dict | None,
+    ) -> WhatIfResult:
+        self.df = df.copy()
+        self.dataset_id = dataset_id
+        self.hypothesis = hypothesis
+        self.understanding = understanding
+        self.cleaning = cleaning
+        self.training = training
+        self.recommendation = recommendation
+        self.cleaning_steps_taken: list[dict[str, Any]] = []
+        self.last_retrain: dict[str, Any] | None = None
+
+        problem_type = understanding.get("problem_type")
+        target = understanding.get("target_candidate")
+
+        first_user_content = (
+            f"Hypothesis: {hypothesis!r}\n\n"
+            f"problem_type={problem_type!r}, target={target!r}\n\n"
+            f"Training report:\n{json.dumps(training, indent=2, default=str)}\n\n"
+            f"Cleaning sidecar:\n{json.dumps(cleaning, indent=2, default=str)}\n\n"
+            f"Current columns ({len(self.df.columns)}): {list(self.df.columns)}"
+        )
+        messages: list[dict[str, Any]] = [{"role": "user", "content": first_user_content}]
+
+        submit_input: dict[str, Any] | None = None
+        tool_call_count = 0
+        forced_once = False
+
+        while True:
+            response = self.client.messages.create(
+                model=MODEL,
+                max_tokens=4096,
+                system=SYSTEM_PROMPT,
+                tools=TOOL_DEFINITIONS,
+                messages=messages,
+            )
+
+            if response.stop_reason != "tool_use":
+                if forced_once:
+                    break
+                messages.append({"role": "assistant", "content": response.content})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "Please call submit_whatif_result now with your conclusion.",
+                    }
+                )
+                forced_once = True
+                continue
+
+            tool_use_blocks = [b for b in response.content if b.type == "tool_use"]
+            messages.append({"role": "assistant", "content": response.content})
+
+            tool_results = []
+            for block in tool_use_blocks:
+                if block.name == "submit_whatif_result":
+                    try:
+                        validated = SubmitWhatIfInput.model_validate(block.input)
+                    except ValidationError as exc:
+                        tool_results.append(
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": block.id,
+                                "content": f"Invalid result: {exc}",
+                                "is_error": True,
+                            }
+                        )
+                        continue
+                    submit_input = validated.model_dump()
+                    tool_results.append(
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": block.id,
+                            "content": "Result received.",
+                        }
+                    )
+                    continue
+
+                is_mutating = block.name in ("rerun_cleaning_step", "retrain")
+                try:
+                    result = self._execute_tool(block.name, block.input)
+                    if is_mutating:
+                        tool_call_count += 1
+                    tool_results.append(
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": block.id,
+                            "content": json.dumps(result, default=str),
+                        }
+                    )
+                except Exception as exc:  # noqa: BLE001 - fed back to Claude, not raised
+                    tool_results.append(
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": block.id,
+                            "content": str(exc),
+                            "is_error": True,
+                        }
+                    )
+
+            messages.append({"role": "user", "content": tool_results})
+
+            if submit_input is not None:
+                break
+
+            if tool_call_count >= MAX_TOOL_CALLS:
+                if forced_once:
+                    break
+                forced_once = True
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Tool-call limit reached ({tool_call_count}/{MAX_TOOL_CALLS}). "
+                            "Call submit_whatif_result now with your best current conclusion."
+                        ),
+                    }
+                )
+
+        if submit_input is None:
+            submit_input = {
+                "executed": False,
+                "action_taken": "Could not conclude within the available tool-call budget.",
+                "baseline_metric": None,
+                "new_metric": None,
+                "delta": None,
+                "narrative": "",
+            }
+        else:
+            submit_input.pop("hypothesis", None)
+
+        return WhatIfResult(
+            dataset_id=dataset_id,
+            problem_type=problem_type,
+            target=target,
+            hypothesis=hypothesis,
+            **submit_input,
+        )
