@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from app.agents.whatif import (
     MAX_TOOL_CALLS,
     SYSTEM_PROMPT,
@@ -7,6 +9,11 @@ from app.agents.whatif import (
     SubmitWhatIfInput,
     WhatIfResult,
 )
+
+
+@pytest.fixture(autouse=True)
+def _data_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTDS_DATA_DIR", str(tmp_path / "u"))
 
 
 def test_tool_definitions_cover_all_four_tools():
@@ -47,7 +54,6 @@ def test_submit_whatif_input_rejects_missing_narrative():
 # ---------------------------------------------------------------------------
 
 import pandas as pd
-import pytest
 from app.agents.whatif import ToolExecutionError, exec_rerun_cleaning_step, exec_retrain
 from app.agents.training import RANDOM_STATE, TEST_SIZE
 
@@ -91,15 +97,13 @@ def test_exec_rerun_cleaning_step_missing_column_raises_recoverable_error():
         exec_rerun_cleaning_step(state, {"column": "does_not_exist", "action": "drop_column"})
 
 
-def test_exec_retrain_named_unknown_candidate_raises_recoverable_error(tmp_path, monkeypatch):
-    monkeypatch.setenv("AGENTDS_DATA_DIR", str(tmp_path / "u"))
+def test_exec_retrain_named_unknown_candidate_raises_recoverable_error():
     state = _FakeState(_churn_df(), {"problem_type": "classification", "target_candidate": "churned"})
     with pytest.raises(ToolExecutionError, match="not in the classification catalog"):
         exec_retrain(state, {"candidate_model": "not_a_real_model"})
 
 
-def test_exec_retrain_real_training_produces_real_score(tmp_path, monkeypatch):
-    monkeypatch.setenv("AGENTDS_DATA_DIR", str(tmp_path / "u"))
+def test_exec_retrain_real_training_produces_real_score():
     state = _FakeState(_churn_df(), {"problem_type": "classification", "target_candidate": "churned"})
     result = exec_retrain(state, {})
     assert result["best_model"] is not None
@@ -127,8 +131,7 @@ class _FakeStateWithSidecars(_FakeState):
         self.cleaning = cleaning
 
 
-def test_exec_get_pipeline_state_freshens_best_score_from_persisted_model(tmp_path, monkeypatch):
-    monkeypatch.setenv("AGENTDS_DATA_DIR", str(tmp_path / "u"))
+def test_exec_get_pipeline_state_freshens_best_score_from_persisted_model():
     df = _churn_df()
     feature_columns = ["age", "tenure", "charges"]
     pipe = Pipeline([("pre", StandardScaler()), ("model", LogisticRegression(random_state=RANDOM_STATE))])
@@ -155,8 +158,7 @@ def test_exec_get_pipeline_state_freshens_best_score_from_persisted_model(tmp_pa
     assert result["best_score"] != -1.0
 
 
-def test_exec_get_pipeline_state_falls_back_when_no_persisted_model(tmp_path, monkeypatch):
-    monkeypatch.setenv("AGENTDS_DATA_DIR", str(tmp_path / "u"))
+def test_exec_get_pipeline_state_falls_back_when_no_persisted_model():
     state = _FakeStateWithSidecars(
         _churn_df(),
         {"problem_type": "classification", "target_candidate": "churned"},
@@ -206,8 +208,7 @@ class FakeAnthropicClient:
         return self._responses.pop(0)
 
 
-def test_agent_run_executes_and_submits_with_real_delta(tmp_path, monkeypatch):
-    monkeypatch.setenv("AGENTDS_DATA_DIR", str(tmp_path / "u"))
+def test_agent_run_executes_and_submits_with_real_delta():
     client = FakeAnthropicClient([
         _response("tool_use", [_tool_use_block("rerun_cleaning_step",
             {"column": "tenure", "action": "drop_column"}, "c1")]),
@@ -225,8 +226,7 @@ def test_agent_run_executes_and_submits_with_real_delta(tmp_path, monkeypatch):
     assert result.new_metric is not None
 
 
-def test_agent_run_forces_submit_at_tool_call_cap(tmp_path, monkeypatch):
-    monkeypatch.setenv("AGENTDS_DATA_DIR", str(tmp_path / "u"))
+def test_agent_run_forces_submit_at_tool_call_cap():
     # 6 rerun_cleaning_step calls that never submit, then the forced nudge, then no submit again
     loop_response = _response("tool_use", [_tool_use_block(
         "rerun_cleaning_step", {"column": "age", "action": "scale", "scale_method": "standard"}, "cN",
@@ -236,6 +236,28 @@ def test_agent_run_forces_submit_at_tool_call_cap(tmp_path, monkeypatch):
     result = agent.run(_churn_df(), "ds-1", "what if", UNDERSTANDING, None, TRAINING_REPORT, None)
     assert result.executed is False  # deterministic fallback
     assert "budget" in result.action_taken.lower()
+
+
+def test_agent_run_terminates_on_repeated_malformed_calls_via_total_backstop():
+    # A ToolExecutionError (unknown action) never increments the successful
+    # tool_call_count, so MAX_TOOL_CALLS alone would never trip here - this
+    # proves the second, unconditional total_tool_call_count backstop is
+    # what forces the loop to terminate instead of running unbounded.
+    from app.agents.whatif import MAX_TOTAL_TOOL_CALLS
+
+    malformed_response = _response("tool_use", [_tool_use_block(
+        "rerun_cleaning_step", {"column": "age", "action": "smote"}, "cBad",
+    )])
+    client = FakeAnthropicClient(
+        [malformed_response] * MAX_TOTAL_TOOL_CALLS + [_response("end_turn", [])]
+    )
+    agent = WhatIfAgent(client=client)
+    result = agent.run(_churn_df(), "ds-1", "what if", UNDERSTANDING, None, TRAINING_REPORT, None)
+    assert result.executed is False  # deterministic fallback
+    assert "budget" in result.action_taken.lower()
+    # Confirms the loop actually stopped at the backstop, not by exhausting
+    # the scripted client (which would raise IndexError on the next pop).
+    assert client._responses == []
 
 
 def test_agent_run_refuses_inexecutable_hypothesis_without_any_mutating_call():

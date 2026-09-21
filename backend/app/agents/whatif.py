@@ -51,7 +51,15 @@ from app.agents.training import TrainingError, run_training
 from app.storage.dataset_store import save_dataset
 
 MODEL = "claude-sonnet-5"
-MAX_TOOL_CALLS = 6  # spec section 4 - does not count get_pipeline_state
+MAX_TOOL_CALLS = 6  # spec section 4 - does not count get_pipeline_state; successful calls only
+# Backstop against a malformed-call retry loop: rerun_cleaning_step/retrain
+# attempts that raise a ToolExecutionError (bad column, bad action, unknown
+# candidate model) never increment MAX_TOOL_CALLS, so without this second,
+# unconditional counter an LLM stuck resubmitting a bad call could loop
+# forever. Generous relative to MAX_TOOL_CALLS because a malformed call
+# fails fast (before any real cleaning/training work), unlike a successful
+# one - mirrors cleaning.py's MAX_ACTION_CALLS/MAX_TOTAL_TOOL_CALLS pattern.
+MAX_TOTAL_TOOL_CALLS = 18
 
 
 # ---------------------------------------------------------------------------
@@ -406,6 +414,7 @@ class WhatIfAgent:
 
         submit_input: dict[str, Any] | None = None
         tool_call_count = 0
+        total_tool_call_count = 0
         forced_once = False
 
         while True:
@@ -459,6 +468,8 @@ class WhatIfAgent:
                     continue
 
                 is_mutating = block.name in ("rerun_cleaning_step", "retrain")
+                if is_mutating:
+                    total_tool_call_count += 1
                 try:
                     result = self._execute_tool(block.name, block.input)
                     if is_mutating:
@@ -485,7 +496,7 @@ class WhatIfAgent:
             if submit_input is not None:
                 break
 
-            if tool_call_count >= MAX_TOOL_CALLS:
+            if tool_call_count >= MAX_TOOL_CALLS or total_tool_call_count >= MAX_TOTAL_TOOL_CALLS:
                 if forced_once:
                     break
                 forced_once = True
@@ -493,7 +504,9 @@ class WhatIfAgent:
                     {
                         "role": "user",
                         "content": (
-                            f"Tool-call limit reached ({tool_call_count}/{MAX_TOOL_CALLS}). "
+                            f"Tool-call limit reached (successful "
+                            f"{tool_call_count}/{MAX_TOOL_CALLS}, total attempts "
+                            f"{total_tool_call_count}/{MAX_TOTAL_TOOL_CALLS}). "
                             "Call submit_whatif_result now with your best current conclusion."
                         ),
                     }
