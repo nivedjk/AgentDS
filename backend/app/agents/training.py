@@ -554,12 +554,16 @@ def run_training(
     understanding_report: dict,
     recommendation_report: dict | None = None,
     client: Any | None = None,
+    narrate_result: bool = True,
 ) -> TrainingReport:
     """Fit every shortlisted catalog model, rank them, and persist each pipeline.
 
     Deterministic end to end: fixed seed, fixed folds, ``n_jobs=1``, metric
     floats rounded upstream. The only optional step is a single ``narrate`` call
-    for prose, wrapped so any failure leaves ``narrative == ""``.
+    for prose, wrapped so any failure leaves ``narrative == ""``. Set
+    ``narrate_result=False`` to skip that call entirely even when ``client``
+    is given (e.g. a caller that only needs the deterministic metrics, such
+    as the What-If agent re-running training for a hypothesis).
     """
     target = understanding_report.get("target_candidate")
     problem_type = understanding_report.get("problem_type")
@@ -676,7 +680,7 @@ def run_training(
     leaderboard = _build_leaderboard(candidates, primary_metric, higher_is_better)
 
     narrative = ""
-    if client is not None:
+    if client is not None and narrate_result:
         try:
             result = narrate(
                 client,
