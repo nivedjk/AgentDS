@@ -17,10 +17,15 @@ here nearly verbatim. Two real differences from that probe: (1)
 ``rerun_cleaning_step`` persists its cleaned working frame via the real
 ``app.storage.dataset_store.save_dataset`` (the probe never touched real
 storage, so it used a synthetic placeholder id), and (2) ``retrain`` calls
-``run_training(..., narrate_result=False)`` (a param that didn't exist yet
-when the probe was built) to avoid a redundant narration round-trip - the
-terminal ``submit_whatif_result`` narrative already supersedes it (see
-``docs/superpowers/specs/2026-09-17-whatif-agent-design.md`` section 7).
+``run_training(..., narrate_result=False, persist=False)`` (params that
+didn't exist yet when the probe was built): ``narrate_result=False`` avoids
+a redundant narration round-trip - the terminal ``submit_whatif_result``
+narrative already supersedes it (see
+``docs/superpowers/specs/2026-09-17-whatif-agent-design.md`` section 7) -
+and ``persist=False`` stops a what-if hypothesis's throwaway retrain
+candidates from being written into the real dataset's Module 5
+``model_dir(dataset_id)``, which would otherwise silently overwrite the
+dataset's real, already-trained model on disk.
 
 Mirrors Module 1/2's structure: deterministic Python functions as the real
 tool implementations, exposed to the LLM as ``TOOL_DEFINITIONS``, plus a
@@ -339,7 +344,7 @@ def exec_retrain(state: Any, args: dict[str, Any]) -> dict[str, Any]:
     try:
         report = run_training(
             state.df.copy(), state.dataset_id, state.understanding, recommendation,
-            client=None, narrate_result=False,
+            client=None, narrate_result=False, persist=False,
         )
     except TrainingError as exc:
         raise ToolExecutionError(str(exc)) from exc

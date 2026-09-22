@@ -111,6 +111,36 @@ def test_exec_retrain_real_training_produces_real_score():
     assert state.last_retrain is not None
 
 
+def test_exec_retrain_does_not_overwrite_real_persisted_model():
+    # Regression test for review finding C1: a What-If retrain against
+    # "ds-test" used to persist its throwaway candidates into the SAME
+    # model_dir("ds-test") that Module 5's real /train endpoint uses,
+    # silently overwriting the dataset's real, already-trained model.
+    from app.storage.dataset_store import model_dir
+
+    df = _churn_df()
+    feature_columns = ["age", "tenure", "charges"]
+    real_pipe = Pipeline(
+        [("pre", StandardScaler()), ("model", LogisticRegression(random_state=RANDOM_STATE))]
+    )
+    real_pipe.fit(df[feature_columns], df["churned"])
+    real_path = model_dir("ds-test") / "logistic_regression.joblib"
+    joblib.dump(real_pipe, real_path)
+    original_bytes = real_path.read_bytes()
+    original_files = sorted(p.name for p in model_dir("ds-test").iterdir())
+
+    state = _FakeState(df, {"problem_type": "classification", "target_candidate": "churned"})
+    result = exec_retrain(state, {})
+
+    assert result["best_model"] is not None  # the retrain itself still worked
+    assert real_path.read_bytes() == original_bytes, (
+        "exec_retrain overwrote the real dataset's persisted Module 5 model"
+    )
+    assert sorted(p.name for p in model_dir("ds-test").iterdir()) == original_files, (
+        "exec_retrain wrote extra candidate files into the real model_dir"
+    )
+
+
 # exec_get_pipeline_state: not covered by the brief's given test list, but
 # it's one of this checkpoint's three real-execution tools (per the task
 # heading) and consumes score_best_pipeline (flagged as an expensive,

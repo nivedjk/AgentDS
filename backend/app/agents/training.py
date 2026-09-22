@@ -555,6 +555,7 @@ def run_training(
     recommendation_report: dict | None = None,
     client: Any | None = None,
     narrate_result: bool = True,
+    persist: bool = True,
 ) -> TrainingReport:
     """Fit every shortlisted catalog model, rank them, and persist each pipeline.
 
@@ -564,6 +565,18 @@ def run_training(
     ``narrate_result=False`` to skip that call entirely even when ``client``
     is given (e.g. a caller that only needs the deterministic metrics, such
     as the What-If agent re-running training for a hypothesis).
+
+    ``persist`` controls whether each fitted candidate pipeline is written to
+    ``model_dir(dataset_id)`` via ``joblib.dump`` (the default, and the only
+    behavior before this parameter existed). Set ``persist=False`` for a
+    caller whose ``dataset_id`` is a real, already-trained dataset but whose
+    run is a throwaway what-if hypothesis that must never touch that
+    dataset's real Module 5 model artifacts on disk - the What-If agent's
+    ``retrain`` tool only ever reads ``best_model``/``best_score``/
+    ``primary_metric`` off the returned report, so it has no use for a
+    retrievable ``.joblib``. When ``False``, ``CandidateResult.model_path``
+    is left ``None`` and ``model_dir(dataset_id)`` is never called (so no
+    directory is created either).
     """
     target = understanding_report.get("target_candidate")
     problem_type = understanding_report.get("problem_type")
@@ -631,8 +644,11 @@ def run_training(
                 pipe, X_train, X_test, y_train, y_test, problem_type
             )
             elapsed = time.perf_counter() - started
-            path = model_dir(dataset_id) / f"{name}.joblib"
-            joblib.dump(pipe, path)
+            model_path: str | None = None
+            if persist:
+                path = model_dir(dataset_id) / f"{name}.joblib"
+                joblib.dump(pipe, path)
+                model_path = str(path)
             candidates.append(
                 CandidateResult(
                     name=name,
@@ -643,7 +659,7 @@ def run_training(
                     },
                     test_metrics=metrics["test"],
                     fit_seconds=round(elapsed, 3),
-                    model_path=str(path),
+                    model_path=model_path,
                     error=None,
                 )
             )
