@@ -36,6 +36,7 @@ terminal ``submit_whatif_result`` tool (Pydantic-validated via
 from __future__ import annotations
 
 import json
+import math
 from typing import Any, Literal
 
 import pandas as pd
@@ -65,6 +66,20 @@ MAX_TOOL_CALLS = 6  # spec section 4 - does not count get_pipeline_state; succes
 # fails fast (before any real cleaning/training work), unlike a successful
 # one - mirrors cleaning.py's MAX_ACTION_CALLS/MAX_TOTAL_TOOL_CALLS pattern.
 MAX_TOTAL_TOOL_CALLS = 18
+
+# Review finding I2 round 2, Part 1 (fix-round-i2-i3-review.md, C-NEW1): the
+# float tolerance used to cross-check a submitted new_metric against
+# self.last_retrain["best_score"] (the real, actual metric a real retrain
+# call produced). Chosen as an absolute tolerance, not relative: metrics
+# here are all in the fixed [0, 1] range (accuracy/f1/r2/etc.), so an
+# absolute bound is simpler to reason about and does not get weirdly tight
+# or loose near 0. 0.005 is deliberately generous enough to cover legitimate
+# rounding - the review's own example allows rounding 0.6243479999... down
+# to 2 decimal places (0.62), whose worst-case rounding error is 0.005 - but
+# it is nowhere close to covering a materially different number: the
+# review's proven fabrication (submitting 0.999 when the real score was
+# 0.624348) is off by ~0.37, two orders of magnitude past this tolerance.
+METRIC_MATCH_TOLERANCE = 0.005
 
 
 # ---------------------------------------------------------------------------
@@ -417,9 +432,14 @@ class WhatIfAgent:
     ``exec_retrain`` read/mutate it directly. ``self.cleaning_steps_taken``/
     ``self.last_retrain`` also double as this run's own recorded
     tool-call history, consulted by the I2 fabrication check before
-    accepting ``executed=true`` on ``submit_whatif_result``; ``self.
-    baseline_score``/``self.baseline_metric`` are captured once, up front,
-    against the untouched input dataframe (I3)."""
+    accepting ``executed=true`` on ``submit_whatif_result`` - not merely
+    "did some real tool call happen" (round 1), but "does the submitted
+    ``new_metric`` actually match what ``self.last_retrain['best_score']``
+    really returned" (round 2 Part 1, within ``METRIC_MATCH_TOLERANCE``),
+    and "a cleaning-only run with no retrain has no real score to check
+    against at all, so it can never produce ``executed=true``" (round 2
+    Part 2); ``self.baseline_score``/``self.baseline_metric`` are captured
+    once, up front, against the untouched input dataframe (I3)."""
 
     def __init__(self, client: Any | None = None):
         self.client = client if client is not None else get_client()
@@ -562,6 +582,91 @@ class WhatIfAgent:
                             }
                         )
                         continue
+
+                    # Review finding I2 round 2, Part 2 (fix-round-i2-i3-review.md,
+                    # C-NEW1, Path B / Probe 2b): a real rerun_cleaning_step
+                    # happened but retrain never did - so there is no real
+                    # "after" score anywhere in this run's state to honestly
+                    # compare a submitted new_metric against. This is NOT a
+                    # "the numbers don't match" case (there is nothing real
+                    # to check the numbers against at all), so it is handled
+                    # architecturally rather than as a number-comparison
+                    # special case: this state can never produce
+                    # executed=True, full stop, regardless of whatever the
+                    # model submits for new_metric/baseline_metric/delta.
+                    # Force the correction here, deterministically, rather
+                    # than rejecting-and-looping (which would depend on the
+                    # model eventually giving up and resubmitting honestly
+                    # within budget) - this guarantees a single honest,
+                    # accurate action_taken in the final result instead of
+                    # risking the generic tool-call-budget fallback message.
+                    if validated.executed and self.last_retrain is None and self.cleaning_steps_taken:
+                        submit_input = validated.model_dump()
+                        submit_input["executed"] = False
+                        cleaning_actions = ", ".join(
+                            s.get("action", "?") for s in self.cleaning_steps_taken
+                        )
+                        submit_input["action_taken"] = (
+                            f"Cleaning step(s) were applied ({cleaning_actions}) but "
+                            "retrain was never called afterward, so there is no real "
+                            "before/after metric to report - only an actual retrain "
+                            "produces a measurable new score."
+                        )
+                        tool_results.append(
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": block.id,
+                                "content": (
+                                    "Received, but executed was forced to false: "
+                                    "cleaning was applied but never evaluated with a "
+                                    "retrain, so there is no real new metric to report."
+                                ),
+                            }
+                        )
+                        continue
+
+                    # Review finding I2 round 2, Part 1 (fix-round-i2-i3-review.md,
+                    # C-NEW1, Path A / Probe 2): a real retrain call DID
+                    # happen, but the round-1 fix only checked that some real
+                    # tool call occurred at all - it never verified the
+                    # submitted new_metric actually corresponds to what that
+                    # real retrain call returned. Cross-check the submitted
+                    # new_metric against self.last_retrain["best_score"] (the
+                    # real, actual metric the real retrain produced), within
+                    # METRIC_MATCH_TOLERANCE for legitimate rounding. A
+                    # materially different number - fabricated or otherwise -
+                    # is rejected via the same recoverable, resubmit-honestly
+                    # pattern as the zero-tool-call check above.
+                    if validated.executed and self.last_retrain is not None:
+                        real_score = self.last_retrain.get("best_score")
+                        submitted = validated.new_metric
+                        matches = (
+                            submitted is not None
+                            and real_score is not None
+                            and math.isfinite(submitted)
+                            and math.isfinite(real_score)
+                            and abs(submitted - real_score) <= METRIC_MATCH_TOLERANCE
+                        )
+                        if not matches:
+                            tool_results.append(
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": block.id,
+                                    "content": (
+                                        f"Rejected: executed=true but the submitted "
+                                        f"new_metric ({submitted!r}) does not match "
+                                        f"the real score this session's actual "
+                                        f"retrain call produced "
+                                        f"({real_score!r}). Small rounding is fine; "
+                                        "a materially different number is not. Call "
+                                        "submit_whatif_result again with the real "
+                                        "new_metric from the retrain tool result, or "
+                                        "submit honestly with executed=false."
+                                    ),
+                                    "is_error": True,
+                                }
+                            )
+                            continue
 
                     submit_input = validated.model_dump()
                     tool_results.append(

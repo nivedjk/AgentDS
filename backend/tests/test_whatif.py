@@ -264,6 +264,16 @@ class FakeAnthropicClient:
 
 
 def test_agent_run_executes_and_submits_with_real_delta():
+    # Review finding I2 round 2, Part 1: submit_whatif_result's new_metric
+    # is now cross-checked against self.last_retrain["best_score"] (the
+    # real score this run's actual retrain call produced), so the scripted
+    # submission must report that real value rather than an arbitrary
+    # plausible-looking one - independently precomputed here via the same
+    # drop-tenure-then-retrain sequence the agent will actually run.
+    precompute_state = _FakeState(_churn_df(), UNDERSTANDING)
+    exec_rerun_cleaning_step(precompute_state, {"column": "tenure", "action": "drop_column"})
+    real_score = exec_retrain(precompute_state, {})["best_score"]
+
     client = FakeAnthropicClient([
         _response("tool_use", [_tool_use_block("rerun_cleaning_step",
             {"column": "tenure", "action": "drop_column"}, "c1")]),
@@ -271,7 +281,7 @@ def test_agent_run_executes_and_submits_with_real_delta():
         _response("tool_use", [_tool_use_block("submit_whatif_result", {
             "hypothesis": "drop tenure", "executed": True,
             "action_taken": "dropped tenure and retrained",
-            "baseline_metric": 0.69, "new_metric": 0.70, "delta": 0.01,
+            "baseline_metric": 0.69, "new_metric": real_score, "delta": real_score - 0.69,
             "narrative": "dropping tenure changed the score slightly",
         }, "c3")]),
     ])
@@ -279,6 +289,7 @@ def test_agent_run_executes_and_submits_with_real_delta():
     result = agent.run(_churn_df(), "ds-1", "what if I dropped tenure", UNDERSTANDING, None, TRAINING_REPORT, None)
     assert result.executed is True
     assert result.new_metric is not None
+    assert result.new_metric == pytest.approx(real_score)
 
 
 def test_agent_run_forces_submit_at_tool_call_cap():
@@ -405,12 +416,19 @@ def test_agent_run_derives_delta_when_executed_true_and_delta_omitted():
     # not left None (which would later crash the router's formatter). A
     # real retrain call precedes the submit so this scenario is not itself
     # a fabrication case caught by I2's executed=true backstop.
+    #
+    # Review finding I2 round 2, Part 1: new_metric is now cross-checked
+    # against the real retrain's best_score, so the scripted submission
+    # must report that real value (precomputed independently here) rather
+    # than an arbitrary one.
+    real_score = exec_retrain(_FakeState(_churn_df(), UNDERSTANDING), {})["best_score"]
+
     client = FakeAnthropicClient([
         _response("tool_use", [_tool_use_block("retrain", {}, "c0")]),
         _response("tool_use", [_tool_use_block("submit_whatif_result", {
             "hypothesis": "drop tenure", "executed": True,
             "action_taken": "dropped tenure and retrained",
-            "baseline_metric": 0.60, "new_metric": 0.65,
+            "baseline_metric": 0.60, "new_metric": real_score,
             "narrative": "score improved slightly",
         }, "c1")]),
     ])
@@ -418,8 +436,8 @@ def test_agent_run_derives_delta_when_executed_true_and_delta_omitted():
     result = agent.run(_churn_df(), "ds-1", "drop tenure", UNDERSTANDING, None, TRAINING_REPORT, None)
     assert result.executed is True
     assert result.baseline_metric == 0.60
-    assert result.new_metric == 0.65
-    assert result.delta == pytest.approx(0.05)
+    assert result.new_metric == pytest.approx(real_score)
+    assert result.delta == pytest.approx(real_score - 0.60)
 
 
 def test_agent_run_forces_metrics_none_when_executed_false_even_if_model_supplied_them():
@@ -584,3 +602,101 @@ def test_agent_reports_true_baseline_even_when_mutating_tool_called_before_get_p
     assert state_result["best_score"] == pytest.approx(true_baseline_score)
     assert state_result["best_score"] != stale_sentinel
     assert state_result["primary_metric"] == true_primary_metric
+
+
+# ---------------------------------------------------------------------------
+# I2 round 2 (fix-round-i2-i3-review.md, C-NEW1) - the round-1 fix only
+# checked that SOME real tool call happened; it never cross-checked the
+# SUBMITTED numbers against what that real tool call actually produced. Two
+# independent fabrication paths survived round 1 (the review's Probes 2 and
+# 2b) - both regression-tested here.
+# ---------------------------------------------------------------------------
+
+
+def test_agent_run_rejects_inflated_new_metric_after_a_real_retrain():
+    # Path A (review's Probe 2): a real retrain call genuinely runs and
+    # produces a real best_score, but the model then submits executed=True
+    # with a new_metric that has nothing to do with what the real retrain
+    # actually returned. self.last_retrain is not None, so round 1's
+    # zero-tool-call check alone does not fire - the fabricated number must
+    # be caught by cross-checking new_metric against
+    # self.last_retrain["best_score"].
+    probe_state = _FakeState(_churn_df(), UNDERSTANDING)
+    real_retrain = exec_retrain(probe_state, {})
+    real_score = real_retrain["best_score"]
+    # Prove 0.999 is materially different from the real score (not merely
+    # assumed) - this dataset's labels are random, so no real score should
+    # be anywhere near 0.999.
+    assert abs(0.999 - real_score) > 0.05
+
+    fabricated_submit = _tool_use_block("submit_whatif_result", {
+        "hypothesis": "drop tenure", "executed": True,
+        "action_taken": "retrained the model",
+        "baseline_metric": 0.6, "new_metric": 0.999, "delta": 0.399,
+        "narrative": "retraining substantially improved the score",
+    }, "cInflated")
+    honest_submit = _tool_use_block("submit_whatif_result", {
+        "hypothesis": "drop tenure", "executed": False,
+        "action_taken": "retrain ran but I cannot honestly report that score",
+        "narrative": "correcting my previous, fabricated new_metric",
+    }, "cHonest")
+
+    client = FakeAnthropicClient([
+        _response("tool_use", [_tool_use_block("retrain", {}, "c1")]),
+        _response("tool_use", [fabricated_submit]),
+        _response("tool_use", [honest_submit]),
+    ])
+    agent = WhatIfAgent(client=client)
+    result = agent.run(_churn_df(), "ds-1", "what if I dropped tenure", UNDERSTANDING, None, TRAINING_REPORT, None)
+
+    # The fabricated 0.999 must never reach the final, accepted result.
+    assert result.executed is False
+    assert result.new_metric is None
+    assert result.new_metric != 0.999
+
+    # Prove the fabricated submission was actually rejected (the loop
+    # continued to a 3rd LLM call), fed back as a recoverable is_error tool
+    # result - not silently accepted just because a real retrain happened.
+    assert len(client.calls) == 3
+    third_call_messages = client.calls[2]["messages"]
+    last_user_message = [m for m in third_call_messages if m["role"] == "user"][-1]
+    rejected_result = next(
+        r for r in last_user_message["content"] if r["tool_use_id"] == "cInflated"
+    )
+    assert rejected_result["is_error"] is True
+    assert "match" in rejected_result["content"].lower()
+
+
+def test_agent_run_forces_executed_false_for_cleaning_only_no_retrain():
+    # Path B (review's Probe 2b): a real, successful rerun_cleaning_step
+    # call happens (scaling an unrelated column), but retrain is never
+    # called at all - so there is no real "after" score anywhere in this
+    # run's state to compare against. This is architecturally different
+    # from Path A: it isn't a "numbers don't match" rejection (there is
+    # nothing real to compare against), so the fix must deterministically
+    # force executed=False in this state regardless of whatever new_metric
+    # the model happens to submit.
+    client = FakeAnthropicClient([
+        _response("tool_use", [_tool_use_block(
+            "rerun_cleaning_step", {"column": "age", "action": "scale", "scale_method": "standard"}, "c1",
+        )]),
+        _response("tool_use", [_tool_use_block("submit_whatif_result", {
+            "hypothesis": "drop tenure", "executed": True,
+            "action_taken": "dropped tenure and retrained the model",
+            "baseline_metric": 0.7, "new_metric": 0.999, "delta": 0.299,
+            "narrative": "scaling age substantially improved the score",
+        }, "cCleaningOnly")]),
+    ])
+    agent = WhatIfAgent(client=client)
+    result = agent.run(_churn_df(), "ds-1", "what if I dropped tenure", UNDERSTANDING, None, TRAINING_REPORT, None)
+
+    # Must come back executed=False, with metrics nulled - never as if a
+    # real evaluation actually happened.
+    assert result.executed is False
+    assert result.new_metric is None
+    assert result.new_metric != 0.999
+    assert result.baseline_metric is None
+    assert result.delta is None
+    # The honest reason must actually explain why - a cleaning-only change
+    # has no measured new score, because no retrain ever ran.
+    assert "retrain" in result.action_taken.lower()
