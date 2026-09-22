@@ -474,6 +474,18 @@ class WhatIfAgent:
 
             tool_results = []
             for block in tool_use_blocks:
+                # Counted for every block reaching this point, submit included -
+                # review finding N1. A valid submit breaks the loop right after
+                # (see `if submit_input is not None: break` below) so whether it
+                # is counted is immaterial; a rejected/schema-invalid submit does
+                # NOT break the loop, so it must be counted or a model stuck
+                # emitting a malformed submit_whatif_result (e.g. missing the
+                # required `narrative` field - the exact shape observed by the
+                # project's own qwen3-whatif-probe) would starve both
+                # MAX_TOOL_CALLS and this MAX_TOTAL_TOOL_CALLS backstop and loop
+                # forever.
+                total_tool_call_count += 1
+
                 if block.name == "submit_whatif_result":
                     try:
                         validated = SubmitWhatIfInput.model_validate(block.input)
@@ -497,7 +509,6 @@ class WhatIfAgent:
                     )
                     continue
 
-                total_tool_call_count += 1
                 is_mutating = block.name in ("rerun_cleaning_step", "retrain")
                 try:
                     result = self._execute_tool(block.name, block.input)

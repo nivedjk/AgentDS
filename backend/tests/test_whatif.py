@@ -337,6 +337,42 @@ def test_agent_run_terminates_on_repeated_unknown_tool_name_calls():
     assert client._responses == []
 
 
+def test_agent_run_terminates_on_repeated_schema_invalid_submit_calls():
+    # Regression test for review finding N1: submit_whatif_result's branch
+    # `continue`s BEFORE total_tool_call_count is incremented, in both the
+    # success and the ValidationError (schema-invalid) cases. So a model
+    # that repeatedly emits a schema-invalid submit_whatif_result (here:
+    # missing the required `narrative` field - the exact malformed shape
+    # the project's own qwen3-whatif-probe observed in real use, per the
+    # implementation plan's Task 2.1 Step 3) incremented neither
+    # tool_call_count nor total_tool_call_count, and the loop never
+    # terminated (confirmed empirically by the review: 501 calls, no
+    # termination). This proves the (now-unconditional) total_tool_call_count
+    # backstop counts a rejected submit too.
+    from app.agents.whatif import MAX_TOTAL_TOOL_CALLS
+
+    invalid_submit_response = _response("tool_use", [_tool_use_block(
+        "submit_whatif_result",
+        {
+            "hypothesis": "drop tenure", "executed": False,
+            "action_taken": "not possible",
+            # `narrative` deliberately omitted - required field, so this is
+            # schema-invalid and hits the ValidationError branch every time.
+        },
+        "cInvalidSubmit",
+    )])
+    client = FakeAnthropicClient(
+        [invalid_submit_response] * MAX_TOTAL_TOOL_CALLS + [_response("end_turn", [])]
+    )
+    agent = WhatIfAgent(client=client)
+    result = agent.run(_churn_df(), "ds-1", "what if", UNDERSTANDING, None, TRAINING_REPORT, None)
+    assert result.executed is False  # deterministic fallback
+    assert "budget" in result.action_taken.lower()
+    # Confirms the loop actually stopped at the backstop, not by exhausting
+    # the scripted client (which would raise IndexError on the next pop).
+    assert client._responses == []
+
+
 def test_agent_run_derives_delta_when_executed_true_and_delta_omitted():
     # Regression test for review finding I1 (agent-side normalization
     # half): a schema-valid submit with executed=True and both metrics
