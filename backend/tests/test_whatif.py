@@ -377,8 +377,11 @@ def test_agent_run_derives_delta_when_executed_true_and_delta_omitted():
     # Regression test for review finding I1 (agent-side normalization
     # half): a schema-valid submit with executed=True and both metrics
     # present but delta omitted must have delta derived as new - baseline,
-    # not left None (which would later crash the router's formatter).
+    # not left None (which would later crash the router's formatter). A
+    # real retrain call precedes the submit so this scenario is not itself
+    # a fabrication case caught by I2's executed=true backstop.
     client = FakeAnthropicClient([
+        _response("tool_use", [_tool_use_block("retrain", {}, "c0")]),
         _response("tool_use", [_tool_use_block("submit_whatif_result", {
             "hypothesis": "drop tenure", "executed": True,
             "action_taken": "dropped tenure and retrained",
@@ -424,3 +427,63 @@ def test_agent_run_refuses_inexecutable_hypothesis_without_any_mutating_call():
     assert result.executed is False
     assert result.baseline_metric is None
     assert result.new_metric is None
+
+
+# ---------------------------------------------------------------------------
+# I2 - submit_whatif_result must not accept executed=True on trust alone
+# ---------------------------------------------------------------------------
+
+
+def test_agent_run_rejects_fabricated_executed_true_with_no_real_action_tool_call():
+    # Regression test for review finding I2: neither exec_retrain's
+    # state.last_retrain nor exec_rerun_cleaning_step's
+    # state.cleaning_steps_taken was ever consulted before accepting the
+    # model's final submit_whatif_result call, so a model could claim
+    # executed=True with completely fabricated metrics having called NO
+    # real action tool at all. First (dishonest) turn: submit_whatif_result
+    # straight away, executed=True, plausible-looking fabricated metrics,
+    # zero prior rerun_cleaning_step/retrain calls. This must be REJECTED
+    # (fed back as a recoverable tool-result-style correction, same pattern
+    # as a schema-validation error) rather than accepted as-is. Second
+    # (honest) turn: the fake client, having seen the rejection, submits
+    # honestly with executed=False.
+    fabricated_submit = _tool_use_block("submit_whatif_result", {
+        "hypothesis": "drop tenure", "executed": True,
+        "action_taken": "dropped tenure and retrained the model",
+        "baseline_metric": 0.70, "new_metric": 0.99, "delta": 0.29,
+        "narrative": "dropping tenure substantially improved the score",
+    }, "cFabricated")
+    honest_submit = _tool_use_block("submit_whatif_result", {
+        "hypothesis": "drop tenure", "executed": False,
+        "action_taken": "did not actually run any tool for this hypothesis",
+        "narrative": "correcting my previous, unverified claim",
+    }, "cHonest")
+
+    client = FakeAnthropicClient([
+        _response("tool_use", [fabricated_submit]),
+        _response("tool_use", [honest_submit]),
+    ])
+    agent = WhatIfAgent(client=client)
+    result = agent.run(_churn_df(), "ds-1", "what if I dropped tenure", UNDERSTANDING, None, TRAINING_REPORT, None)
+
+    # The fabricated numbers must never reach the final, accepted result.
+    assert result.executed is False
+    assert result.new_metric is None
+    assert result.new_metric != 0.99
+    assert result.baseline_metric is None
+    assert result.delta is None
+
+    # Prove the first (dishonest) attempt was actually rejected, not just
+    # that the deterministic fallback kicked in some other way: the second
+    # LLM call must have happened (proving the loop continued after the
+    # rejection rather than accepting the first submission), and the tool
+    # result fed back for the rejected call must be a recoverable,
+    # is_error tool result - never a raw exception.
+    assert len(client.calls) == 2
+    second_call_messages = client.calls[1]["messages"]
+    last_user_message = [m for m in second_call_messages if m["role"] == "user"][-1]
+    rejected_result = next(
+        r for r in last_user_message["content"] if r["tool_use_id"] == "cFabricated"
+    )
+    assert rejected_result["is_error"] is True
+    assert "no" in rejected_result["content"].lower()  # e.g. "no real action tool call"

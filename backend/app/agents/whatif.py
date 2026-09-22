@@ -499,6 +499,39 @@ class WhatIfAgent:
                             }
                         )
                         continue
+
+                    # Review finding I2: never accept executed=true on the
+                    # model's self-report alone. Cross-check against this
+                    # run's OWN recorded tool-call history
+                    # (self.cleaning_steps_taken / self.last_retrain, both
+                    # populated only by a real exec_rerun_cleaning_step /
+                    # exec_retrain call) - never anything the model claims
+                    # about itself. If executed=true but no real action tool
+                    # actually ran, reject the submission with a
+                    # recoverable, tool-result-style correction (same
+                    # established pattern as the schema-validation branch
+                    # above) so the model must resubmit honestly, rather
+                    # than silently accepting a fabricated result.
+                    if validated.executed and not self.cleaning_steps_taken and self.last_retrain is None:
+                        tool_results.append(
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": block.id,
+                                "content": (
+                                    "Rejected: executed=true but no real "
+                                    "rerun_cleaning_step or retrain call has "
+                                    "actually run in this session (no "
+                                    "recorded cleaning steps, no recorded "
+                                    "retrain). Call submit_whatif_result "
+                                    "again - either actually call "
+                                    "rerun_cleaning_step/retrain first, or "
+                                    "submit honestly with executed=false."
+                                ),
+                                "is_error": True,
+                            }
+                        )
+                        continue
+
                     submit_input = validated.model_dump()
                     tool_results.append(
                         {
