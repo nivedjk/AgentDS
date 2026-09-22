@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from app.agents.whatif import (
@@ -141,12 +143,16 @@ def test_exec_retrain_does_not_overwrite_real_persisted_model():
     )
 
 
-# exec_get_pipeline_state: not covered by the brief's given test list, but
-# it's one of this checkpoint's three real-execution tools (per the task
-# heading) and consumes score_best_pipeline (flagged as an expensive,
-# real CV re-fit) - covered here with a real persisted model so that
-# "freshen the score" path is exercised for real, not just left untested.
-from app.agents.whatif import exec_get_pipeline_state
+# exec_get_pipeline_state / _capture_baseline: not covered by the brief's
+# given test list, but they're the pipeline-state read path (per the task
+# heading) and _capture_baseline consumes score_best_pipeline (flagged as
+# an expensive, real CV re-fit) - covered here with a real persisted model
+# so that "freshen the score" path is exercised for real, not just left
+# untested. Split across two functions per review finding I3:
+# _capture_baseline does the one real re-score, called once by
+# WhatIfAgent.run; exec_get_pipeline_state just echoes the cached result
+# back on every call, however many times it's invoked, whatever order.
+from app.agents.whatif import exec_get_pipeline_state, _capture_baseline
 from app.storage.dataset_store import model_dir
 import joblib
 from sklearn.linear_model import LogisticRegression
@@ -155,13 +161,18 @@ from sklearn.preprocessing import StandardScaler
 
 
 class _FakeStateWithSidecars(_FakeState):
-    def __init__(self, df, understanding, training, cleaning=None, recommendation=None):
+    def __init__(
+        self, df, understanding, training, cleaning=None, recommendation=None,
+        baseline_score=None, baseline_metric=None,
+    ):
         super().__init__(df, understanding, recommendation)
         self.training = training
         self.cleaning = cleaning
+        self.baseline_score = baseline_score
+        self.baseline_metric = baseline_metric
 
 
-def test_exec_get_pipeline_state_freshens_best_score_from_persisted_model():
+def test_capture_baseline_freshens_score_from_persisted_model():
     df = _churn_df()
     feature_columns = ["age", "tenure", "charges"]
     pipe = Pipeline([("pre", StandardScaler()), ("model", LogisticRegression(random_state=RANDOM_STATE))])
@@ -178,24 +189,38 @@ def test_exec_get_pipeline_state_freshens_best_score_from_persisted_model():
         "best_score": -1.0,  # deliberately stale; a fresh score must replace it
         "candidates": [{"name": "logistic_regression", "model_path": str(path)}],
     }
-    state = _FakeStateWithSidecars(
-        df, {"problem_type": "classification", "target_candidate": "churned"}, training,
-    )
-    result = exec_get_pipeline_state(state)
-    assert result["best_model"] == "logistic_regression"
-    assert result["primary_metric"] == "f1_macro"
-    assert 0.0 <= result["best_score"] <= 1.0
-    assert result["best_score"] != -1.0
+    best_score, primary_metric = _capture_baseline(training, df)
+    assert primary_metric == "f1_macro"
+    assert 0.0 <= best_score <= 1.0
+    assert best_score != -1.0
 
 
-def test_exec_get_pipeline_state_falls_back_when_no_persisted_model():
+def test_capture_baseline_falls_back_when_no_persisted_model():
+    training = {
+        "best_model": "logistic_regression", "primary_metric": "f1_macro",
+        "best_score": 0.5, "candidates": [],
+    }
+    best_score, primary_metric = _capture_baseline(training, _churn_df())
+    assert best_score == 0.5
+    assert primary_metric == "f1_macro"
+
+
+def test_exec_get_pipeline_state_reports_the_precomputed_baseline_verbatim():
+    # exec_get_pipeline_state must never itself call score_best_pipeline -
+    # it just echoes back whatever WhatIfAgent.run captured once, up front
+    # (review finding I3). A baseline_score that could not have come from a
+    # fresh re-score of this df/training combination, plus no persisted
+    # model file on disk at all, proves nothing is recomputed here.
     state = _FakeStateWithSidecars(
         _churn_df(),
         {"problem_type": "classification", "target_candidate": "churned"},
-        {"best_model": "logistic_regression", "primary_metric": "f1_macro", "best_score": 0.5, "candidates": []},
+        {"best_model": "logistic_regression", "candidates": []},
+        baseline_score=0.4242, baseline_metric="f1_macro",
     )
     result = exec_get_pipeline_state(state)
-    assert result["best_score"] == 0.5
+    assert result["best_score"] == 0.4242
+    assert result["primary_metric"] == "f1_macro"
+    assert result["best_model"] == "logistic_regression"
     assert result["has_cleaned_dataset"] is False
     assert result["cleaning_steps_so_far"] == []
 
@@ -487,3 +512,75 @@ def test_agent_run_rejects_fabricated_executed_true_with_no_real_action_tool_cal
     )
     assert rejected_result["is_error"] is True
     assert "no" in rejected_result["content"].lower()  # e.g. "no real action tool call"
+
+
+# ---------------------------------------------------------------------------
+# I3 - baseline must be captured once, at the true start of the run, against
+# the untouched input dataframe - never recomputed against the (possibly
+# mutated) working frame.
+# ---------------------------------------------------------------------------
+
+from app.agents._model_reuse import score_best_pipeline
+
+
+def test_agent_reports_true_baseline_even_when_mutating_tool_called_before_get_pipeline_state():
+    # Regression test for review finding I3: exec_get_pipeline_state used to
+    # call score_best_pipeline(training, state.df) on EVERY invocation, and
+    # state.df is the agent's live, already-mutated working frame - nothing
+    # required get_pipeline_state to be called before a mutating tool. Here
+    # the agent calls rerun_cleaning_step FIRST (dropping "tenure", a
+    # feature column the persisted model needs), and only THEN calls
+    # get_pipeline_state. Under the old code this makes score_best_pipeline
+    # raise ModelReuseError (missing feature columns) and silently fall
+    # back to the training report's stale cached best_score sentinel below.
+    # The fix captures the real baseline once, up front, against the
+    # original untouched dataframe, before the agent has had any chance to
+    # mutate anything - so the reported baseline must match that real,
+    # independently-computed value regardless of call order.
+    df = _churn_df()
+    feature_columns = ["age", "tenure", "charges"]
+    pipe = Pipeline([("pre", StandardScaler()), ("model", LogisticRegression(random_state=RANDOM_STATE))])
+    pipe.fit(df[feature_columns], df["churned"])
+    path = model_dir("ds-1") / "logistic_regression.joblib"
+    joblib.dump(pipe, path)
+
+    stale_sentinel = -999.0
+    training = {
+        "target": "churned", "feature_columns": feature_columns,
+        "problem_type": "classification", "stratified": True,
+        "primary_metric": "f1_macro", "best_model": "logistic_regression",
+        "best_score": stale_sentinel,  # deliberately wrong - must never surface
+        "candidates": [{"name": "logistic_regression", "model_path": str(path)}],
+    }
+
+    # Independently compute the TRUE baseline against the original,
+    # untouched df - this is what the test asserts against.
+    true_baseline_score, true_primary_metric = score_best_pipeline(training, df)
+    assert true_baseline_score != stale_sentinel
+
+    client = FakeAnthropicClient([
+        _response("tool_use", [_tool_use_block(
+            "rerun_cleaning_step", {"column": "tenure", "action": "drop_column"}, "c1",
+        )]),
+        _response("tool_use", [_tool_use_block("get_pipeline_state", {}, "c2")]),
+        _response("tool_use", [_tool_use_block("submit_whatif_result", {
+            "hypothesis": "drop tenure", "executed": True,
+            "action_taken": "dropped tenure",
+            "baseline_metric": true_baseline_score, "new_metric": true_baseline_score,
+            "delta": 0.0, "narrative": "dropped tenure, no retrain yet",
+        }, "c3")]),
+    ])
+    agent = WhatIfAgent(client=client)
+    agent.run(df, "ds-1", "what if I dropped tenure", UNDERSTANDING, None, training, None)
+
+    # Inspect the tool_result actually fed back for the get_pipeline_state
+    # call (c2), which is present in the messages sent on the 3rd LLM call.
+    third_call_messages = client.calls[2]["messages"]
+    last_user_message = [m for m in third_call_messages if m["role"] == "user"][-1]
+    state_result = json.loads(next(
+        r["content"] for r in last_user_message["content"] if r["tool_use_id"] == "c2"
+    ))
+
+    assert state_result["best_score"] == pytest.approx(true_baseline_score)
+    assert state_result["best_score"] != stale_sentinel
+    assert state_result["primary_metric"] == true_primary_metric

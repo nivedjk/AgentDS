@@ -267,23 +267,40 @@ class ToolExecutionError(Exception):
     ``is_error`` tool result, never raised out of the agent loop."""
 
 
-def exec_get_pipeline_state(state: Any) -> dict[str, Any]:
-    """Read-only pipeline snapshot. Freshens ``best_score`` via
-    ``score_best_pipeline`` (a real re-scored test-set metric, not the
-    possibly-stale cached value) when a persisted best model is loadable;
-    falls back to the cached sidecar values otherwise. Expensive (a full
-    CV re-fit) - called once per invocation, never looped internally."""
-    training = state.training or {}
-    cleaning = state.cleaning or {}
+def _capture_baseline(training: dict, df: pd.DataFrame) -> tuple[float | None, str | None]:
+    """Score the best persisted pipeline once, against ``df`` - a real
+    re-scored test-set metric via ``score_best_pipeline`` (falling back to
+    the training report's cached sidecar ``best_score``/``primary_metric``
+    on ``ModelReuseError``, e.g. no persisted model, or a schema mismatch).
 
+    Called exactly once, in ``WhatIfAgent.run``, against the original,
+    completely untouched input dataframe - before the agent has had any
+    opportunity to call a mutating tool (review finding I3).
+    ``exec_get_pipeline_state`` only ever reads back the cached result of
+    this single call; it never recomputes anything against the live,
+    possibly-mutated working frame."""
     best_model = training.get("best_model")
     primary_metric = training.get("primary_metric")
     best_score = training.get("best_score")
     if best_model:
         try:
-            best_score, primary_metric = score_best_pipeline(training, state.df)
+            best_score, primary_metric = score_best_pipeline(training, df)
         except ModelReuseError:
             pass  # fall back to the cached sidecar values
+    return best_score, primary_metric
+
+
+def exec_get_pipeline_state(state: Any) -> dict[str, Any]:
+    """Read-only pipeline snapshot. Reports the baseline best_score/
+    primary_metric captured exactly once, at the true start of the run,
+    against the original untouched dataframe (``WhatIfAgent.run`` calls
+    ``_capture_baseline`` before the agent gets any chance to call a
+    mutating tool) - review finding I3. Never recomputed here against
+    ``state.df``, which may already be mutated by a prior
+    rerun_cleaning_step/retrain call. Genuinely free/cheap - no CV re-fit
+    happens on this call path; call this as many times as needed."""
+    training = state.training or {}
+    cleaning = state.cleaning or {}
 
     return {
         "dataset_id": state.dataset_id,
@@ -291,9 +308,9 @@ def exec_get_pipeline_state(state: Any) -> dict[str, Any]:
         "target": state.understanding.get("target_candidate"),
         "has_cleaned_dataset": bool(cleaning.get("cleaned_dataset_id")),
         "cleaning_steps_so_far": [s.get("tool") for s in cleaning.get("steps", [])],
-        "best_model": best_model,
-        "primary_metric": primary_metric,
-        "best_score": best_score,
+        "best_model": training.get("best_model"),
+        "primary_metric": state.baseline_metric,
+        "best_score": state.baseline_score,
         "current_columns": list(state.df.columns),
     }
 
@@ -394,9 +411,15 @@ class WhatIfAgent:
     what-if hypothesis. Own state (``self.df``/``self.dataset_id``/
     ``self.understanding``/``self.cleaning``/``self.training``/
     ``self.recommendation``/``self.cleaning_steps_taken``/
-    ``self.last_retrain``) plays the role the standalone probe's
-    ``ProbeState`` played - ``exec_get_pipeline_state``/
-    ``exec_rerun_cleaning_step``/``exec_retrain`` read/mutate it directly."""
+    ``self.last_retrain``/``self.baseline_score``/``self.baseline_metric``)
+    plays the role the standalone probe's ``ProbeState`` played -
+    ``exec_get_pipeline_state``/``exec_rerun_cleaning_step``/
+    ``exec_retrain`` read/mutate it directly. ``self.cleaning_steps_taken``/
+    ``self.last_retrain`` also double as this run's own recorded
+    tool-call history, consulted by the I2 fabrication check before
+    accepting ``executed=true`` on ``submit_whatif_result``; ``self.
+    baseline_score``/``self.baseline_metric`` are captured once, up front,
+    against the untouched input dataframe (I3)."""
 
     def __init__(self, client: Any | None = None):
         self.client = client if client is not None else get_client()
@@ -429,6 +452,14 @@ class WhatIfAgent:
         self.recommendation = recommendation
         self.cleaning_steps_taken: list[dict[str, Any]] = []
         self.last_retrain: dict[str, Any] | None = None
+
+        # Review finding I3: capture the baseline exactly once, here, at
+        # the true start of the run - against ``df``, the original,
+        # completely untouched input dataframe - before the loop below has
+        # had any opportunity to call a mutating tool. exec_get_pipeline_state
+        # reports this cached value for the rest of the run; it is never
+        # recomputed against the (possibly mutated) self.df.
+        self.baseline_score, self.baseline_metric = _capture_baseline(training, df)
 
         problem_type = understanding.get("problem_type")
         target = understanding.get("target_candidate")
