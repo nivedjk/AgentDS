@@ -362,8 +362,11 @@ tool-call budget."`) rather than erroring.
 `WhatIfResult` fields: `dataset_id`, `problem_type`, `target` (copied from
 the `understanding` sidecar, not re-derived), `hypothesis` (echoed back),
 `executed`, `action_taken` (what was actually done, or why nothing was),
-`baseline_metric` / `new_metric` / `delta` (all `null` when `executed=false`
-— never a guessed number), `narrative`. The dataset the agent mutates while
+`baseline_metric` / `new_metric` / `delta` — `new_metric` is `null` when
+`executed=false` (never a guessed number); `baseline_metric` and `delta`
+may still be populated (the pipeline's current score, and `0.0`
+respectively) even when nothing executed, since there's no new run to
+compare against, `narrative`. The dataset the agent mutates while
 executing (`rerun_cleaning_step` / `retrain`) is its own in-memory working
 copy plus the `{dataset_id}_whatif.csv` side file it writes — the original
 dataset and its own sidecars are never touched.
