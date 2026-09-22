@@ -290,6 +290,53 @@ def test_agent_run_terminates_on_repeated_malformed_calls_via_total_backstop():
     assert client._responses == []
 
 
+def test_agent_run_terminates_on_repeated_get_pipeline_state_calls():
+    # Regression test for review finding C2: get_pipeline_state is a
+    # non-mutating tool, so the old `if is_mutating: total_tool_call_count
+    # += 1` guard never counted it - a model that keeps re-grounding itself
+    # with this free tool escaped both caps and ran the fake client's
+    # scripted responses dry (proving no termination at all). training with
+    # best_model=None keeps each call cheap (skips score_best_pipeline).
+    from app.agents.whatif import MAX_TOTAL_TOOL_CALLS
+
+    pipeline_state_response = _response(
+        "tool_use", [_tool_use_block("get_pipeline_state", {}, "cState")]
+    )
+    client = FakeAnthropicClient(
+        [pipeline_state_response] * MAX_TOTAL_TOOL_CALLS + [_response("end_turn", [])]
+    )
+    agent = WhatIfAgent(client=client)
+    training_no_model = {**TRAINING_REPORT, "best_model": None}
+    result = agent.run(
+        _churn_df(), "ds-1", "what if", UNDERSTANDING, None, training_no_model, None
+    )
+    assert result.executed is False  # deterministic fallback
+    assert "budget" in result.action_taken.lower()
+    # Confirms the loop actually stopped at the backstop, not by exhausting
+    # the scripted client (which would raise IndexError on the next pop).
+    assert client._responses == []
+
+
+def test_agent_run_terminates_on_repeated_unknown_tool_name_calls():
+    # Second variant from the review: an unrecognized/hallucinated tool
+    # name also bypassed the old is_mutating-gated counter (is_mutating is
+    # False for any name outside the two mutating tools, recognized or
+    # not), so this loop was equally unbounded before the fix.
+    from app.agents.whatif import MAX_TOTAL_TOOL_CALLS
+
+    unknown_response = _response(
+        "tool_use", [_tool_use_block("frobnicate", {}, "cUnknown")]
+    )
+    client = FakeAnthropicClient(
+        [unknown_response] * MAX_TOTAL_TOOL_CALLS + [_response("end_turn", [])]
+    )
+    agent = WhatIfAgent(client=client)
+    result = agent.run(_churn_df(), "ds-1", "what if", UNDERSTANDING, None, TRAINING_REPORT, None)
+    assert result.executed is False  # deterministic fallback
+    assert "budget" in result.action_taken.lower()
+    assert client._responses == []
+
+
 def test_agent_run_refuses_inexecutable_hypothesis_without_any_mutating_call():
     client = FakeAnthropicClient([_response("tool_use", [_tool_use_block("submit_whatif_result", {
         "hypothesis": "use SMOTE", "executed": False,

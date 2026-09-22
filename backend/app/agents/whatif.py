@@ -472,9 +472,8 @@ class WhatIfAgent:
                     )
                     continue
 
+                total_tool_call_count += 1
                 is_mutating = block.name in ("rerun_cleaning_step", "retrain")
-                if is_mutating:
-                    total_tool_call_count += 1
                 try:
                     result = self._execute_tool(block.name, block.input)
                     if is_mutating:
