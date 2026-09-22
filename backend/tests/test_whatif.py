@@ -337,6 +337,47 @@ def test_agent_run_terminates_on_repeated_unknown_tool_name_calls():
     assert client._responses == []
 
 
+def test_agent_run_derives_delta_when_executed_true_and_delta_omitted():
+    # Regression test for review finding I1 (agent-side normalization
+    # half): a schema-valid submit with executed=True and both metrics
+    # present but delta omitted must have delta derived as new - baseline,
+    # not left None (which would later crash the router's formatter).
+    client = FakeAnthropicClient([
+        _response("tool_use", [_tool_use_block("submit_whatif_result", {
+            "hypothesis": "drop tenure", "executed": True,
+            "action_taken": "dropped tenure and retrained",
+            "baseline_metric": 0.60, "new_metric": 0.65,
+            "narrative": "score improved slightly",
+        }, "c1")]),
+    ])
+    agent = WhatIfAgent(client=client)
+    result = agent.run(_churn_df(), "ds-1", "drop tenure", UNDERSTANDING, None, TRAINING_REPORT, None)
+    assert result.executed is True
+    assert result.baseline_metric == 0.60
+    assert result.new_metric == 0.65
+    assert result.delta == pytest.approx(0.05)
+
+
+def test_agent_run_forces_metrics_none_when_executed_false_even_if_model_supplied_them():
+    # The mirror normalization: executed=False must never carry a guessed
+    # baseline/new/delta through, even if a model (incorrectly) supplied
+    # numbers alongside executed=false.
+    client = FakeAnthropicClient([
+        _response("tool_use", [_tool_use_block("submit_whatif_result", {
+            "hypothesis": "use SMOTE", "executed": False,
+            "action_taken": "SMOTE is not supported",
+            "baseline_metric": 0.6, "new_metric": 0.7, "delta": 0.1,
+            "narrative": "no resampling tool exists",
+        }, "c1")]),
+    ])
+    agent = WhatIfAgent(client=client)
+    result = agent.run(_churn_df(), "ds-1", "what if I used SMOTE", UNDERSTANDING, None, TRAINING_REPORT, None)
+    assert result.executed is False
+    assert result.baseline_metric is None
+    assert result.new_metric is None
+    assert result.delta is None
+
+
 def test_agent_run_refuses_inexecutable_hypothesis_without_any_mutating_call():
     client = FakeAnthropicClient([_response("tool_use", [_tool_use_block("submit_whatif_result", {
         "hypothesis": "use SMOTE", "executed": False,

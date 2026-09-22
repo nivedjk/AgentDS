@@ -359,6 +359,31 @@ def exec_retrain(state: Any, args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _normalize_metrics(submit_input: dict[str, Any]) -> None:
+    """Normalize baseline_metric/new_metric/delta in place - review finding
+    I1. ``SubmitWhatIfInput.delta`` is optional, so a schema-valid call can
+    set ``executed=true`` without supplying it (or supply mismatched
+    executed=false + numbers); nothing upstream enforced either direction.
+
+    - ``executed`` false: force all three fields to ``None`` - never carry
+      through a guessed/stale number just because a model supplied one.
+    - ``executed`` true with both metrics present but ``delta`` missing:
+      derive it (``new - baseline``) rather than leaving it ``None``, which
+      would otherwise reach the router's ``f"{delta:+g}"`` formatter and
+      raise ``TypeError`` - an unhandled 500 that discards a completed run.
+    """
+    if not submit_input.get("executed"):
+        submit_input["baseline_metric"] = None
+        submit_input["new_metric"] = None
+        submit_input["delta"] = None
+        return
+
+    baseline = submit_input.get("baseline_metric")
+    new = submit_input.get("new_metric")
+    if submit_input.get("delta") is None and baseline is not None and new is not None:
+        submit_input["delta"] = new - baseline
+
+
 # ---------------------------------------------------------------------------
 # Agentic loop (Claude tool use)
 # ---------------------------------------------------------------------------
@@ -527,6 +552,8 @@ class WhatIfAgent:
             }
         else:
             submit_input.pop("hypothesis", None)
+
+        _normalize_metrics(submit_input)
 
         return WhatIfResult(
             dataset_id=dataset_id,

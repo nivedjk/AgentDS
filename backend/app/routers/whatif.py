@@ -35,6 +35,27 @@ from app.storage.dataset_store import get_artifact, get_cleaning_report, get_rep
 router = APIRouter(prefix="/datasets", tags=["whatif"])
 
 
+def _format_change(result: WhatIfResult) -> str:
+    """Render the before/after change for the saved artifact/report.
+
+    Defensive regardless of what produced ``result``: ``WhatIfAgent.run``
+    normalizes baseline_metric/new_metric/delta (review finding I1), but
+    this formatter must never crash on a schema-valid None here anyway -
+    a schema-valid ``executed=true`` result with a missing delta (or
+    metrics) is possible in principle, and the old
+    ``f"{result.delta:+g}"`` raised TypeError on exactly that, turning a
+    completed (possibly expensive) run into an unhandled 500 discarded
+    before ``save_artifact`` ever ran.
+    """
+    if not result.executed:
+        return "not executed"
+    if result.baseline_metric is None or result.new_metric is None:
+        return "executed (metrics unavailable)"
+    if result.delta is None:
+        return f"{result.baseline_metric} -> {result.new_metric}"
+    return f"{result.baseline_metric} -> {result.new_metric} ({result.delta:+g})"
+
+
 @router.post("/{dataset_id}/whatif", response_model=WhatIfResult)
 def whatif_endpoint(dataset_id: str, body: WhatIfRequest) -> WhatIfResult:
     try:
@@ -68,10 +89,7 @@ def whatif_endpoint(dataset_id: str, body: WhatIfRequest) -> WhatIfResult:
             "summary": result.narrative,
             "deltas": [{
                 "label": result.action_taken,
-                "change": (
-                    "not executed" if not result.executed
-                    else f"{result.baseline_metric} -> {result.new_metric} ({result.delta:+g})"
-                ),
+                "change": _format_change(result),
             }],
         }],
         # Full result also stored flat, for GET to return exactly what was submitted.

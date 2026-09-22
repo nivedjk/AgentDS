@@ -80,6 +80,63 @@ def test_post_then_get_whatif_roundtrips(monkeypatch):
     assert get_resp.json()["hypothesis"] == "try SMOTE"
 
 
+def test_post_whatif_200_when_executed_true_and_delta_none(monkeypatch):
+    # Regression test for review finding I1: a schema-valid
+    # SubmitWhatIfInput with executed=True but no delta supplied (delta is
+    # float | None = None, and nothing previously normalized it) made the
+    # router's f"{result.delta:+g}" formatter raise TypeError -> an
+    # unhandled 500 AFTER the (possibly expensive) agent run completed and
+    # BEFORE save_artifact persisted anything. The router must be None-safe
+    # regardless of what WhatIfAgent.run returns.
+    from app.agents.whatif import WhatIfResult
+
+    def fake_run(self, df, dataset_id, hypothesis, understanding, cleaning, training, recommendation):
+        return WhatIfResult(
+            dataset_id=dataset_id, problem_type="classification", target="churned",
+            hypothesis=hypothesis, executed=True, action_taken="dropped tenure and retrained",
+            baseline_metric=0.6, new_metric=0.65, delta=None,
+            narrative="dropping tenure changed the score slightly",
+        )
+
+    monkeypatch.setattr("app.agents.whatif.WhatIfAgent.run", fake_run)
+    monkeypatch.setattr("app.agents._llm_client.check_llm_available", lambda: None)
+
+    tc = TestClient(app)
+    dataset_id = _seed_trained_dataset()
+    resp = tc.post(f"/datasets/{dataset_id}/whatif", json={"hypothesis": "drop tenure"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["executed"] is True
+    assert body["baseline_metric"] == 0.6
+    assert body["new_metric"] == 0.65
+
+    # The run must also have actually been persisted (save_artifact ran) -
+    # the original bug discarded a completed run entirely on the 500.
+    get_resp = tc.get(f"/datasets/{dataset_id}/whatif")
+    assert get_resp.status_code == 200
+
+
+def test_post_whatif_200_when_executed_true_and_all_metrics_none(monkeypatch):
+    # Companion edge case: executed=True with no metrics at all (mirror
+    # case from the review) must still not crash the router's formatter.
+    from app.agents.whatif import WhatIfResult
+
+    def fake_run(self, df, dataset_id, hypothesis, understanding, cleaning, training, recommendation):
+        return WhatIfResult(
+            dataset_id=dataset_id, problem_type="classification", target="churned",
+            hypothesis=hypothesis, executed=True, action_taken="ran but metrics unavailable",
+            baseline_metric=None, new_metric=None, delta=None, narrative="",
+        )
+
+    monkeypatch.setattr("app.agents.whatif.WhatIfAgent.run", fake_run)
+    monkeypatch.setattr("app.agents._llm_client.check_llm_available", lambda: None)
+
+    tc = TestClient(app)
+    dataset_id = _seed_trained_dataset()
+    resp = tc.post(f"/datasets/{dataset_id}/whatif", json={"hypothesis": "drop tenure"})
+    assert resp.status_code == 200
+
+
 def test_post_whatif_422_when_agent_run_raises_validation_error(monkeypatch):
     """WhatIfResult.problem_type is a required Literal["classification",
     "regression"] field with no default, populated from the understanding
