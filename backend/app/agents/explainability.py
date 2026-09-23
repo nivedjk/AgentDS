@@ -19,15 +19,14 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-import joblib
 import numpy as np
 import pandas as pd
 import shap
 from pydantic import BaseModel
-from sklearn.model_selection import train_test_split
 
 from app.agents._llm import narrate
-from app.agents.training import RANDOM_STATE, TEST_SIZE
+from app.agents._model_reuse import ModelReuseError, load_best_pipeline_and_split
+from app.agents.training import RANDOM_STATE
 from app.storage.dataset_store import get_artifact
 
 # ---------------------------------------------------------------------------
@@ -196,66 +195,23 @@ def run_explainability(
     original fallback ``app/routers/train.py`` uses before calling this.
     """
     training_report = get_artifact(dataset_id, "training")
-    if training_report is None:
-        raise ExplainabilityError(
-            f"no training report for dataset {dataset_id!r}; run /train first"
-        )
-
-    best_name = training_report.get("best_model")
-    if not best_name:
-        raise ExplainabilityError(
-            "no best_model in training report; all candidates failed"
-        )
-
-    candidate = next(
-        (c for c in training_report.get("candidates", []) if c.get("name") == best_name),
-        None,
-    )
-    if candidate is None or not candidate.get("model_path"):
-        raise ExplainabilityError(
-            f"no model_path recorded for best_model {best_name!r} in the training report"
-        )
 
     try:
-        pipeline = joblib.load(candidate["model_path"])
-    except (FileNotFoundError, OSError) as exc:
-        raise ExplainabilityError(
-            f"could not load persisted model for {best_name!r}: {exc}"
-        ) from exc
+        (
+            pipeline,
+            X_train,
+            X_test,
+            y_train,
+            y_test,
+            target,
+            feature_columns,
+            problem_type,
+            stratified,
+        ) = load_best_pipeline_and_split(training_report, df)
+    except ModelReuseError as exc:
+        raise ExplainabilityError(str(exc)) from exc
 
-    target = training_report.get("target")
-    feature_columns = training_report.get("feature_columns") or []
-    problem_type = training_report.get("problem_type")
-    stratified = training_report.get("stratified", True)
-
-    if problem_type not in ("classification", "regression"):
-        raise ExplainabilityError(
-            f"training report problem_type is {problem_type!r}; cannot explain"
-        )
-    if not target or target not in df.columns:
-        raise ExplainabilityError(
-            f"target {target!r} from the training report is not a column in the dataset"
-        )
-    missing = [c for c in feature_columns if c not in df.columns]
-    if missing:
-        raise ExplainabilityError(
-            f"feature columns from the training report are missing from the dataset: {missing}"
-        )
-
-    df = df.dropna(subset=[target])
-    X, y = df[feature_columns], df[target]
-
-    if problem_type == "classification" and stratified:
-        X_train, X_test, y_train, y_test = train_test_split(
-            X, y, test_size=TEST_SIZE, random_state=RANDOM_STATE, stratify=y
-        )
-    else:
-        X_train, X_test, y_train, y_test = train_test_split(
-            X, y, test_size=TEST_SIZE, random_state=RANDOM_STATE
-        )
-
-    if len(X_test) == 0:
-        raise ExplainabilityError("reproduced test split has zero rows; cannot explain")
+    best_name = training_report.get("best_model")
 
     pre = pipeline.named_steps["pre"]
     model = pipeline.named_steps["model"]

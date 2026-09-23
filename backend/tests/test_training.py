@@ -543,6 +543,26 @@ def test_run_training_narration_failure_is_non_fatal(clf_df):
     assert report.best_model is not None
 
 
+def test_run_training_narrate_result_false_skips_narration_even_with_client(clf_df):
+    client = FakeAnthropicClient(
+        [_response("tool_use", [_tool_use_block("submit_narrative", {"narrative": "should not appear"})])]
+    )
+    report = run_training(
+        clf_df, "ds-nr-false", UNDERSTANDING_CLF, REC_CLF,
+        client=client, narrate_result=False,
+    )
+    assert report.narrative == ""
+    assert client.calls == []  # narrate() must never have been invoked
+
+
+def test_run_training_narrate_result_default_true_preserves_existing_behavior(clf_df):
+    client = FakeAnthropicClient(
+        [_response("tool_use", [_tool_use_block("submit_narrative", {"narrative": "real prose"})])]
+    )
+    report = run_training(clf_df, "ds-nr-true", UNDERSTANDING_CLF, REC_CLF, client=client)
+    assert report.narrative == "real prose"
+
+
 def test_run_training_stratified_fallback_warns(rare_class_df, monkeypatch):
     # The stratified split must raise on the singleton class (that is what we are
     # exercising); the non-stratified fallback split must then keep every

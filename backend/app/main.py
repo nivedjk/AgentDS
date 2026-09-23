@@ -24,6 +24,7 @@ from app.routers import (  # noqa: E402  (must follow load_dotenv above)
     status,
     train,
     visualize,
+    whatif,
 )
 
 app = FastAPI(title="AgentDS", version="0.1.0")
@@ -46,6 +47,7 @@ app.include_router(train.router)
 app.include_router(explain.router)
 app.include_router(report.router)
 app.include_router(status.router)
+app.include_router(whatif.router)
 
 
 @app.get("/")

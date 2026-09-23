@@ -267,6 +267,23 @@ export default function DatasetLayout({
                 </Link>
               );
             })}
+
+            <div className="my-1.5 border-t border-hairline" />
+
+            <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
+              Tools
+            </div>
+
+            <Link
+              href={`/datasets/${datasetId}/whatif`}
+              className={`flex items-center gap-2 rounded-control px-3 py-2 text-sm transition-colors ${
+                pathname === `/datasets/${datasetId}/whatif`
+                  ? "bg-panel-raised text-fg font-medium"
+                  : "text-fg-muted hover:bg-panel-raised hover:text-fg"
+              }`}
+            >
+              What-If
+            </Link>
           </nav>
 
           {error && (
@@ -298,7 +315,8 @@ export default function DatasetLayout({
                 <>
                   <span>/</span>
                   <span className="text-fg font-semibold">
-                    {PIPELINE_STAGES.find((s) => pathname.endsWith(s.slug))?.label ?? "Stage"}
+                    {PIPELINE_STAGES.find((s) => pathname.endsWith(s.slug))?.label ??
+                      (pathname.endsWith("whatif") ? "What-If" : "Stage")}
                   </span>
                 </>
               )}

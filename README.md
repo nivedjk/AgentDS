@@ -45,10 +45,14 @@ flowchart LR
     M4 --> M5[5 · Training & Evaluation]
     M5 --> M6[6 · Explainability]
     M6 --> M7[7 · Final Report]
+    M7 --> M8[8 · What-If]
 ```
 
-A What-If / counterfactual agent (Module 8) is reserved in the code but **not
-built yet**.
+Module 8, the What-If agent, sits outside the linear pipeline: once a dataset
+has a training report, it takes a plain-language hypothesis ("what if I
+dropped tenure_months?") and either actually executes it — one cleaning
+transform, or a retrain — and reports a real before/after metric, or honestly
+declines when the hypothesis doesn't map to anything it can actually run.
 
 ## Modules at a glance
 
@@ -61,6 +65,7 @@ built yet**.
 | 5 | **Training & Evaluation** | Every shortlisted model fitted, 5-fold CV + held-out scores, ranked leaderboard, persisted pipelines | Optional best-effort narration (training never depends on it) | `POST /datasets/{id}/train` |
 | 6 | **Explainability** | SHAP global feature importance + per-prediction top reasons for the best model | 1 narration call | `POST /datasets/{id}/explain` |
 | 7 | **Report** | One assembled `FinalReport` (10 sections) copied verbatim from every upstream sidecar | 1 narration call (exec summary + section intros + conclusion) | `POST` / `GET /datasets/{id}/report` · `GET .../report/pdf` · `GET .../report/docx` (export = no LLM) |
+| 8 | **What-If** | Interprets one plain-language hypothesis; either really executes it (one cleaning transform and/or a retrain) and reports `baseline_metric`/`new_metric`/`delta`, or honestly declines with a plain reason — never a fabricated result | Agentic tool-use loop (`get_pipeline_state` → `rerun_cleaning_step`/`retrain` → terminal `submit_whatif_result`, capped at 6 successful mutating calls) | `POST` / `GET /datasets/{id}/whatif` |
 
 LLM-gated endpoints return `503` when the configured provider isn't reachable;
 `/quick-stats`, the report `GET`s, and the PDF/Word exports work fully offline.
@@ -203,15 +208,13 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-~13 test modules under `backend/tests/`, one per pipeline stage.
+18 test modules under `backend/tests/`, one (or more) per pipeline stage.
 
 ## Roadmap
 
 <details>
 <summary>Planned, not yet built</summary>
 
-- **Module 8 — What-If / counterfactual agent** (`whatif` kind is already
-  reserved in the backend and frontend, but no implementation exists).
 - Authentication.
 - Database-backed persistence to replace the on-disk sidecar store.
 
