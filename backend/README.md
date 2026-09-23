@@ -339,15 +339,15 @@ declines. Defined in `app/agents/whatif.py`.
 There is no generic "run arbitrary code" escape hatch. Exactly two kinds of
 hypothesis are executable — everything else (resampling like SMOTE, feature
 engineering, changing the train/test split, hyperparameter tuning, a model
-family outside the fixed catalog) must come back `executed=false` with a
-plain reason, never a fabricated metric:
+family outside the fixed catalog) must come back declined with a plain
+reason, never a fabricated metric:
 
 | Tool | Purpose |
 | --- | --- |
 | `get_pipeline_state()` | Read-only, free, called first to ground the agent: whether a cleaned dataset exists and what cleaning steps ran so far, current best model/primary metric/score (re-scored on the spot via `score_best_pipeline` when a persisted pipeline is loadable, else the cached sidecar value), problem type, target, current columns. Does not count against the `MAX_TOOL_CALLS` budget, but every call to it still counts toward the `MAX_TOTAL_TOOL_CALLS` backstop below. |
 | `rerun_cleaning_step(column, action, ...)` | Applies ONE real column-level cleaning transform (`impute`/`drop_column`/`remove_duplicates`/`flag_outliers`/`encode`/`scale`, reusing the exact Module 2 `apply_*` functions) to the agent's own working copy of the dataframe and persists it under a fresh `{dataset_id}_whatif.csv`. A bad column name or a missing action-specific parameter (e.g. `strategy` for `impute`) comes back as a recoverable tool error the agent sees and can react to, not an exception. |
 | `retrain()` | Retrains via `run_training(..., narrate_result=False, persist=False)` on the agent's current working dataframe — either the existing candidate set, or one named catalog model (`candidate_model`) when the hypothesis calls out a specific model. `narrate_result=False` avoids a redundant narration round-trip; the terminal tool's own narrative supersedes it. `persist=False` means **no model artifacts are written to disk anywhere** for a What-If retrain — `model_dir(dataset_id)` is never called, so the real dataset's already-persisted Module 5 model on disk is never touched or overwritten, and the throwaway candidate pipelines this retrain fits are never written anywhere either. Only `best_model`/`best_score`/`primary_metric` from the returned report are used. |
-| `submit_whatif_result(...)` | Terminal tool, ends the loop. Schema-validated via `SubmitWhatIfInput` (`hypothesis`, `executed`, `action_taken`, optional `baseline_metric`/`new_metric`/`delta`, `narrative`). An invalid call is fed back to the agent as a recoverable tool error rather than crashing the request — and, like every other non-terminal tool call, still counts toward `MAX_TOTAL_TOOL_CALLS` so a model stuck emitting a schema-invalid submit can't loop forever either. |
+| `submit_whatif_result(...)` | Terminal tool, ends the loop. Schema-validated via `SubmitWhatIfInput`, which holds only interpretive text: `hypothesis`, `action_taken`, `narrative` (`additionalProperties: false`; any extra field a model sends anyway is dropped). The model cannot submit `executed` or any metric — see `WhatIfResult` below. An invalid call is fed back to the agent as a recoverable tool error rather than crashing the request — and, like every other non-terminal tool call, still counts toward `MAX_TOTAL_TOOL_CALLS` so a model stuck emitting a schema-invalid submit can't loop forever either. |
 
 Two separate call-count limits, mirroring Module 2's cleaning-loop pattern:
 `MAX_TOOL_CALLS = 6` counts only **successful** `rerun_cleaning_step`/
@@ -366,14 +366,16 @@ rather than erroring.
 `WhatIfResult` fields: `dataset_id`, `problem_type`, `target` (copied from
 the `understanding` sidecar, not re-derived), `hypothesis` (echoed back),
 `executed`, `action_taken` (what was actually done, or why nothing was),
-`baseline_metric` / `new_metric` / `delta` / `narrative`. `_normalize_metrics`
-enforces this unconditionally before the result is returned: whenever
-`executed=false`, `baseline_metric`, `new_metric`, **and** `delta` are all
-forced to `null` — never a guessed or stale number just because a model
-happened to supply one, and this applies equally to the synthesized
-budget-exhaustion fallback. When `executed=true` with both `baseline_metric`
-and `new_metric` present but `delta` omitted by the model, `delta` is derived
-as `new_metric - baseline_metric` rather than left `null`. The dataset the agent mutates while
+`baseline_metric` / `new_metric` / `delta` / `narrative`. Every factual
+field is computed by the harness (`_harness_facts`), never taken from the
+model (review finding C-NEW2): `executed` is `true` only when a real
+`retrain` ran and no `rerun_cleaning_step` was applied after it;
+`baseline_metric` is the score captured once, up front, against the untouched
+input; `new_metric` is the real retrain's `best_score`; `delta` is
+`new_metric - baseline_metric` when both are finite numbers. Whenever
+`executed=false` - including the budget-exhaustion fallback - all three
+metrics are `null`, and a cleaning step that was never followed by a retrain
+gets a harness-written `action_taken` explaining why nothing was measured. The dataset the agent mutates while
 executing (`rerun_cleaning_step` / `retrain`) is its own in-memory working
 copy plus the `{dataset_id}_whatif.csv` side file it writes — the original
 dataset and its own sidecars are never touched.

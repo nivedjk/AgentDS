@@ -8,7 +8,10 @@ real action tools below - or honestly refuses. There is no generic
 (1) one named column-level cleaning transform, via ``rerun_cleaning_step``,
 and (2) a retrain, via ``retrain``. Everything else (resampling, feature
 engineering, changing the train/test split, hyperparameter tuning, ...) must
-be honestly declined with ``executed=false`` - never a fabricated result.
+be honestly declined - never a fabricated result. The model only ever
+submits interpretive text; every factual field of the result (executed,
+baseline/new metric, delta) is computed by the harness from real tool
+results (review finding C-NEW2).
 
 Tool schemas, system prompt, and the real-execution dispatch below were
 validated standalone against qwen3:8b across 15 hypotheses (15/15 correct)
@@ -40,7 +43,7 @@ import math
 from typing import Any, Literal
 
 import pandas as pd
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from app.agents._llm_client import get_client
 from app.agents._model_reuse import ModelReuseError, score_best_pipeline
@@ -67,19 +70,6 @@ MAX_TOOL_CALLS = 6  # spec section 4 - does not count get_pipeline_state; succes
 # one - mirrors cleaning.py's MAX_ACTION_CALLS/MAX_TOTAL_TOOL_CALLS pattern.
 MAX_TOTAL_TOOL_CALLS = 18
 
-# Review finding I2 round 2, Part 1 (fix-round-i2-i3-review.md, C-NEW1): the
-# float tolerance used to cross-check a submitted new_metric against
-# self.last_retrain["best_score"] (the real, actual metric a real retrain
-# call produced). Chosen as an absolute tolerance, not relative: metrics
-# here are all in the fixed [0, 1] range (accuracy/f1/r2/etc.), so an
-# absolute bound is simpler to reason about and does not get weirdly tight
-# or loose near 0. 0.005 is deliberately generous enough to cover legitimate
-# rounding - the review's own example allows rounding 0.6243479999... down
-# to 2 decimal places (0.62), whose worst-case rounding error is 0.005 - but
-# it is nowhere close to covering a materially different number: the
-# review's proven fabrication (submitting 0.999 when the real score was
-# 0.624348) is off by ~0.37, two orders of magnitude past this tolerance.
-METRIC_MATCH_TOLERANCE = 0.005
 
 
 # ---------------------------------------------------------------------------
@@ -92,14 +82,20 @@ class WhatIfRequest(BaseModel):
 
 
 class SubmitWhatIfInput(BaseModel):
-    """Terminal tool payload - spec section 5, SubmitWhatIfInput."""
+    """Terminal tool payload - spec section 5, SubmitWhatIfInput.
+
+    Interpretive fields only (review finding C-NEW2). ``executed``,
+    ``baseline_metric``, ``new_metric`` and ``delta`` are facts, so the
+    model has no field to submit them in: ``WhatIfAgent.run`` computes them
+    itself from ``self.baseline_score`` and this run's real tool-call
+    history. The tool schema advertises ``additionalProperties: false``;
+    anything extra a model sends anyway is dropped on validation and can
+    never reach ``WhatIfResult``."""
+
+    model_config = ConfigDict(extra="ignore", json_schema_extra={"additionalProperties": False})
 
     hypothesis: str
-    executed: bool
     action_taken: str
-    baseline_metric: float | None = None
-    new_metric: float | None = None
-    delta: float | None = None
     narrative: str
 
 
@@ -213,10 +209,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "submit_whatif_result",
         "description": (
             "Submit your final, honest conclusion. Calling this ends the "
-            "investigation. If the hypothesis does not map to anything you "
-            "can actually do with the tools above, set executed=false and "
-            "explain why in action_taken - never invent a result for "
-            "something you did not actually run."
+            "investigation. Describe what you actually did (or why the "
+            "hypothesis is not executable) in action_taken, and explain the "
+            "outcome in narrative. The baseline and new metrics are filled "
+            "in automatically from the real tool results - do not restate "
+            "numbers you did not get from a tool result."
         ),
         "input_schema": SubmitWhatIfInput.model_json_schema(),
     },
@@ -241,14 +238,12 @@ SYSTEM_PROMPT = (
     "Call get_pipeline_state first to ground yourself in the real current "
     "state (it's free). If the hypothesis is executable: call "
     "rerun_cleaning_step and/or retrain to actually make the change and get "
-    "a real new metric, then call submit_whatif_result with executed=true, "
-    "the real baseline_metric (from get_pipeline_state or a fresh retrain), "
-    "the real new_metric, and their delta. If the hypothesis is NOT "
-    "executable with these tools: call submit_whatif_result immediately "
-    "with executed=false and a plain, honest reason in action_taken - do "
-    "not call rerun_cleaning_step or retrain for something that doesn't "
-    "match what they do, and do not report a fabricated baseline_metric/"
-    "new_metric/delta for something you did not actually run. Being "
+    "a real new metric, then call submit_whatif_result describing what you "
+    "did - the baseline/new metrics and delta are recorded automatically "
+    "from the real tool results. If the hypothesis is NOT executable with "
+    "these tools: call submit_whatif_result immediately with a plain, "
+    "honest reason in action_taken - do not call rerun_cleaning_step or "
+    "retrain for something that doesn't match what they do. Being "
     "honestly unable to do something is the correct answer far more often "
     "than inventing a plausible-sounding mapping."
 )
@@ -391,29 +386,30 @@ def exec_retrain(state: Any, args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _normalize_metrics(submit_input: dict[str, Any]) -> None:
-    """Normalize baseline_metric/new_metric/delta in place - review finding
-    I1. ``SubmitWhatIfInput.delta`` is optional, so a schema-valid call can
-    set ``executed=true`` without supplying it (or supply mismatched
-    executed=false + numbers); nothing upstream enforced either direction.
+def _harness_facts(
+    baseline_score: float | None,
+    last_retrain: dict[str, Any] | None,
+    unevaluated_cleaning: bool,
+) -> dict[str, Any]:
+    """The factual half of ``WhatIfResult``, computed only from this run's
+    own recorded state - review finding C-NEW2. The model never submits any
+    of these, so there is nothing for it to fabricate.
 
-    - ``executed`` false: force all three fields to ``None`` - never carry
-      through a guessed/stale number just because a model supplied one.
-    - ``executed`` true with both metrics present but ``delta`` missing:
-      derive it (``new - baseline``) rather than leaving it ``None``, which
-      would otherwise reach the router's ``f"{delta:+g}"`` formatter and
-      raise ``TypeError`` - an unhandled 500 that discards a completed run.
-    """
-    if not submit_input.get("executed"):
-        submit_input["baseline_metric"] = None
-        submit_input["new_metric"] = None
-        submit_input["delta"] = None
-        return
+    ``executed`` is true only when a real retrain ran and no cleaning step
+    was applied after it (a cleaning change is only measured once a
+    retrain follows it). ``baseline_metric`` is the score captured once, up
+    front, against the untouched input (I3); ``new_metric`` is the real
+    retrain's ``best_score``; ``delta`` is derived from those two only when
+    both are real finite numbers."""
+    if last_retrain is None or unevaluated_cleaning:
+        return {"executed": False, "baseline_metric": None, "new_metric": None, "delta": None}
 
-    baseline = submit_input.get("baseline_metric")
-    new = submit_input.get("new_metric")
-    if submit_input.get("delta") is None and baseline is not None and new is not None:
-        submit_input["delta"] = new - baseline
+    baseline = baseline_score
+    new = last_retrain.get("best_score")
+    delta = None
+    if baseline is not None and new is not None and math.isfinite(baseline) and math.isfinite(new):
+        delta = new - baseline
+    return {"executed": True, "baseline_metric": baseline, "new_metric": new, "delta": delta}
 
 
 # ---------------------------------------------------------------------------
@@ -431,15 +427,10 @@ class WhatIfAgent:
     ``exec_get_pipeline_state``/``exec_rerun_cleaning_step``/
     ``exec_retrain`` read/mutate it directly. ``self.cleaning_steps_taken``/
     ``self.last_retrain`` also double as this run's own recorded
-    tool-call history, consulted by the I2 fabrication check before
-    accepting ``executed=true`` on ``submit_whatif_result`` - not merely
-    "did some real tool call happen" (round 1), but "does the submitted
-    ``new_metric`` actually match what ``self.last_retrain['best_score']``
-    really returned" (round 2 Part 1, within ``METRIC_MATCH_TOLERANCE``),
-    and "a cleaning-only run with no retrain has no real score to check
-    against at all, so it can never produce ``executed=true``" (round 2
-    Part 2); ``self.baseline_score``/``self.baseline_metric`` are captured
-    once, up front, against the untouched input dataframe (I3)."""
+    tool-call history, from which ``_harness_facts`` computes every factual
+    field of the final result (C-NEW2); ``self.baseline_score``/
+    ``self.baseline_metric`` are captured once, up front, against the
+    untouched input dataframe (I3)."""
 
     def __init__(self, client: Any | None = None):
         self.client = client if client is not None else get_client()
@@ -496,6 +487,10 @@ class WhatIfAgent:
         submit_input: dict[str, Any] | None = None
         tool_call_count = 0
         total_tool_call_count = 0
+        # True while a successful rerun_cleaning_step has not yet been
+        # followed by a successful retrain - i.e. the current working frame's
+        # effect on the metric has never been measured.
+        unevaluated_cleaning = False
         forced_once = False
 
         while True:
@@ -551,123 +546,6 @@ class WhatIfAgent:
                         )
                         continue
 
-                    # Review finding I2: never accept executed=true on the
-                    # model's self-report alone. Cross-check against this
-                    # run's OWN recorded tool-call history
-                    # (self.cleaning_steps_taken / self.last_retrain, both
-                    # populated only by a real exec_rerun_cleaning_step /
-                    # exec_retrain call) - never anything the model claims
-                    # about itself. If executed=true but no real action tool
-                    # actually ran, reject the submission with a
-                    # recoverable, tool-result-style correction (same
-                    # established pattern as the schema-validation branch
-                    # above) so the model must resubmit honestly, rather
-                    # than silently accepting a fabricated result.
-                    if validated.executed and not self.cleaning_steps_taken and self.last_retrain is None:
-                        tool_results.append(
-                            {
-                                "type": "tool_result",
-                                "tool_use_id": block.id,
-                                "content": (
-                                    "Rejected: executed=true but no real "
-                                    "rerun_cleaning_step or retrain call has "
-                                    "actually run in this session (no "
-                                    "recorded cleaning steps, no recorded "
-                                    "retrain). Call submit_whatif_result "
-                                    "again - either actually call "
-                                    "rerun_cleaning_step/retrain first, or "
-                                    "submit honestly with executed=false."
-                                ),
-                                "is_error": True,
-                            }
-                        )
-                        continue
-
-                    # Review finding I2 round 2, Part 2 (fix-round-i2-i3-review.md,
-                    # C-NEW1, Path B / Probe 2b): a real rerun_cleaning_step
-                    # happened but retrain never did - so there is no real
-                    # "after" score anywhere in this run's state to honestly
-                    # compare a submitted new_metric against. This is NOT a
-                    # "the numbers don't match" case (there is nothing real
-                    # to check the numbers against at all), so it is handled
-                    # architecturally rather than as a number-comparison
-                    # special case: this state can never produce
-                    # executed=True, full stop, regardless of whatever the
-                    # model submits for new_metric/baseline_metric/delta.
-                    # Force the correction here, deterministically, rather
-                    # than rejecting-and-looping (which would depend on the
-                    # model eventually giving up and resubmitting honestly
-                    # within budget) - this guarantees a single honest,
-                    # accurate action_taken in the final result instead of
-                    # risking the generic tool-call-budget fallback message.
-                    if validated.executed and self.last_retrain is None and self.cleaning_steps_taken:
-                        submit_input = validated.model_dump()
-                        submit_input["executed"] = False
-                        cleaning_actions = ", ".join(
-                            s.get("action", "?") for s in self.cleaning_steps_taken
-                        )
-                        submit_input["action_taken"] = (
-                            f"Cleaning step(s) were applied ({cleaning_actions}) but "
-                            "retrain was never called afterward, so there is no real "
-                            "before/after metric to report - only an actual retrain "
-                            "produces a measurable new score."
-                        )
-                        tool_results.append(
-                            {
-                                "type": "tool_result",
-                                "tool_use_id": block.id,
-                                "content": (
-                                    "Received, but executed was forced to false: "
-                                    "cleaning was applied but never evaluated with a "
-                                    "retrain, so there is no real new metric to report."
-                                ),
-                            }
-                        )
-                        continue
-
-                    # Review finding I2 round 2, Part 1 (fix-round-i2-i3-review.md,
-                    # C-NEW1, Path A / Probe 2): a real retrain call DID
-                    # happen, but the round-1 fix only checked that some real
-                    # tool call occurred at all - it never verified the
-                    # submitted new_metric actually corresponds to what that
-                    # real retrain call returned. Cross-check the submitted
-                    # new_metric against self.last_retrain["best_score"] (the
-                    # real, actual metric the real retrain produced), within
-                    # METRIC_MATCH_TOLERANCE for legitimate rounding. A
-                    # materially different number - fabricated or otherwise -
-                    # is rejected via the same recoverable, resubmit-honestly
-                    # pattern as the zero-tool-call check above.
-                    if validated.executed and self.last_retrain is not None:
-                        real_score = self.last_retrain.get("best_score")
-                        submitted = validated.new_metric
-                        matches = (
-                            submitted is not None
-                            and real_score is not None
-                            and math.isfinite(submitted)
-                            and math.isfinite(real_score)
-                            and abs(submitted - real_score) <= METRIC_MATCH_TOLERANCE
-                        )
-                        if not matches:
-                            tool_results.append(
-                                {
-                                    "type": "tool_result",
-                                    "tool_use_id": block.id,
-                                    "content": (
-                                        f"Rejected: executed=true but the submitted "
-                                        f"new_metric ({submitted!r}) does not match "
-                                        f"the real score this session's actual "
-                                        f"retrain call produced "
-                                        f"({real_score!r}). Small rounding is fine; "
-                                        "a materially different number is not. Call "
-                                        "submit_whatif_result again with the real "
-                                        "new_metric from the retrain tool result, or "
-                                        "submit honestly with executed=false."
-                                    ),
-                                    "is_error": True,
-                                }
-                            )
-                            continue
-
                     submit_input = validated.model_dump()
                     tool_results.append(
                         {
@@ -683,6 +561,10 @@ class WhatIfAgent:
                     result = self._execute_tool(block.name, block.input)
                     if is_mutating:
                         tool_call_count += 1
+                    if block.name == "rerun_cleaning_step":
+                        unevaluated_cleaning = True
+                    elif block.name == "retrain":
+                        unevaluated_cleaning = False
                     tool_results.append(
                         {
                             "type": "tool_result",
@@ -722,23 +604,33 @@ class WhatIfAgent:
                 )
 
         if submit_input is None:
-            submit_input = {
-                "executed": False,
-                "action_taken": "Could not conclude within the available tool-call budget.",
-                "baseline_metric": None,
-                "new_metric": None,
-                "delta": None,
-                "narrative": "",
-            }
-        else:
-            submit_input.pop("hypothesis", None)
+            return WhatIfResult(
+                dataset_id=dataset_id,
+                problem_type=problem_type,
+                target=target,
+                hypothesis=hypothesis,
+                executed=False,
+                action_taken="Could not conclude within the available tool-call budget.",
+                narrative="",
+            )
 
-        _normalize_metrics(submit_input)
+        facts = _harness_facts(self.baseline_score, self.last_retrain, unevaluated_cleaning)
+        action_taken = submit_input["action_taken"]
+        if not facts["executed"] and unevaluated_cleaning:
+            cleaning_actions = ", ".join(s.get("action", "?") for s in self.cleaning_steps_taken)
+            action_taken = (
+                f"Cleaning step(s) were applied ({cleaning_actions}) but "
+                "retrain was never called afterward, so there is no real "
+                "before/after metric to report - only an actual retrain "
+                "produces a measurable new score."
+            )
 
         return WhatIfResult(
             dataset_id=dataset_id,
             problem_type=problem_type,
             target=target,
             hypothesis=hypothesis,
-            **submit_input,
+            action_taken=action_taken,
+            narrative=submit_input["narrative"],
+            **facts,
         )
