@@ -279,7 +279,56 @@ def test_agent_run_forces_submission_after_tool_call_cap(sample_df):
     report = agent.run(sample_df, "ds-cap")
 
     assert len(client.calls) == 9
-    assert report.problem_type == "unclear"
+    # An "unclear" submission falls back to the heuristic target guess.
+    assert report.target_candidate == "target"
+    assert report.problem_type == "classification"
+
+
+def _submit_only_client(submit_input):
+    return FakeAnthropicClient(
+        [_response("tool_use", [_tool_use_block("submit_report", submit_input, "call_1")])]
+    )
+
+
+def _submission(target, problem_type):
+    return {
+        "target_candidate": target,
+        "problem_type": problem_type,
+        "reasoning": "LLM reasoning.",
+        "narrative": "LLM narrative.",
+        "key_findings": [],
+    }
+
+
+@pytest.mark.parametrize(
+    "target, problem_type",
+    [
+        (None, "unclear"),
+        ("target", "unclear"),
+        (None, "classification"),
+        ("no_such_column", "classification"),
+    ],
+)
+def test_agent_run_falls_back_to_heuristic_when_llm_target_unusable(
+    sample_df, target, problem_type
+):
+    agent = DataUnderstandingAgent(client=_submit_only_client(_submission(target, problem_type)))
+
+    report = agent.run(sample_df, "ds-fallback")
+
+    assert report.target_candidate == "target"
+    assert report.problem_type == "classification"
+    assert "heuristic" in report.reasoning.lower()
+
+
+def test_agent_run_keeps_llm_target_when_usable(sample_df):
+    agent = DataUnderstandingAgent(client=_submit_only_client(_submission("income", "regression")))
+
+    report = agent.run(sample_df, "ds-keep")
+
+    assert report.target_candidate == "income"
+    assert report.problem_type == "regression"
+    assert report.reasoning == "LLM reasoning."
 
 
 def test_agent_run_marks_failed_tool_call_as_error(sample_df):

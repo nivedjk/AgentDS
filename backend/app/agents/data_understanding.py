@@ -522,6 +522,25 @@ class DataUnderstandingAgent:
                 "key_findings": [],
             }
 
+        # Downstream stages need a real target and a concrete problem type.
+        # If the LLM gave neither (or named a column that doesn't exist),
+        # fall back to the same heuristic quick_stats uses.
+        if (
+            submit_input.get("target_candidate") not in df.columns
+            or submit_input.get("problem_type") not in ("classification", "regression")
+        ):
+            target, problem_type = _guess_target_and_problem_type(df)
+            submit_input = {
+                **submit_input,
+                "target_candidate": target,
+                "problem_type": problem_type,
+                "reasoning": (
+                    f"{submit_input.get('reasoning', '')} [The agent gave no usable "
+                    f"target, so the heuristic picked {target!r} ({problem_type}) "
+                    "as the likely-named/last column.]"
+                ).strip(),
+            }
+
         return DataUnderstandingReport(
             dataset_id=dataset_id,
             n_rows=len(df),
