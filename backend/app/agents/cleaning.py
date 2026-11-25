@@ -19,6 +19,7 @@ isolation. ``CleaningAgent`` is the only stateful piece: it reassigns
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any, Literal
 
 import numpy as np
@@ -465,8 +466,14 @@ _ACTION_DISPATCH = {
 class CleaningAgent:
     """Drives a mutating Claude tool-use cleaning loop over one dataset."""
 
-    def __init__(self, client: Any | None = None):
+    def __init__(
+        self,
+        client: Any | None = None,
+        on_step: Callable[[CleaningStep], None] | None = None,
+    ):
         self.client = client if client is not None else get_client()
+        # Called after each successful mutating step (used for live progress).
+        self.on_step = on_step
 
     def _prepare(
         self, df: pd.DataFrame, dataset_id: str, context_report: dict
@@ -500,15 +507,19 @@ class CleaningAgent:
 
         new_df, result = handler(self.df, tool_input)
         self.df = new_df
-        self.steps.append(
-            CleaningStep(
-                order=len(self.steps) + 1,
-                tool=name,
-                reason=tool_input.get("reason", ""),
-                params={k: v for k, v in tool_input.items() if k != "reason"},
-                result=result,
-            )
+        step = CleaningStep(
+            order=len(self.steps) + 1,
+            tool=name,
+            reason=tool_input.get("reason", ""),
+            params={k: v for k, v in tool_input.items() if k != "reason"},
+            result=result,
         )
+        self.steps.append(step)
+        if self.on_step is not None:
+            try:
+                self.on_step(step)
+            except Exception:  # noqa: BLE001 - progress reporting must never break cleaning
+                pass
         return result
 
     def run(

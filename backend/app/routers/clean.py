@@ -24,6 +24,16 @@ from app.storage.dataset_store import (
 
 router = APIRouter(prefix="/datasets", tags=["cleaning"])
 
+# Live progress for the in-flight (or last) cleaning run, per dataset.
+# In-memory only: it's a UI nicety, the saved report remains the source of truth.
+_CLEAN_PROGRESS: dict[str, dict] = {}
+
+
+@router.get("/{dataset_id}/clean/progress")
+def get_clean_progress(dataset_id: str) -> dict:
+    """Steps the cleaning agent has applied so far in the current run."""
+    return _CLEAN_PROGRESS.get(dataset_id, {"running": False, "steps": []})
+
 
 @router.get("/{dataset_id}/clean")
 def get_clean_endpoint(dataset_id: str) -> dict:
@@ -49,8 +59,24 @@ def clean_endpoint(dataset_id: str) -> CleaningReport:
         context_report = understanding.model_dump()
         save_report(dataset_id, context_report)
 
-    agent = CleaningAgent()
-    report = agent.run(df, dataset_id, context_report)
+    progress: dict = {"running": True, "steps": []}
+    _CLEAN_PROGRESS[dataset_id] = progress
+
+    def on_step(step) -> None:
+        progress["steps"].append(
+            {
+                "order": step.order,
+                "tool": step.tool,
+                "column": step.params.get("column"),
+                "reason": step.reason,
+            }
+        )
+
+    agent = CleaningAgent(on_step=on_step)
+    try:
+        report = agent.run(df, dataset_id, context_report)
+    finally:
+        progress["running"] = False
 
     cleaned_id = save_dataset(
         f"{dataset_id}_cleaned.csv", agent.df.to_csv(index=False).encode()

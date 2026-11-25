@@ -419,7 +419,7 @@ class DataUnderstandingAgent:
         tool_call_count = 0
         forced_once = False
 
-        extra = think_kwargs(self.client, "AGENTDS_ANALYZE_THINK", None)
+        extra = think_kwargs(self.client, "AGENTDS_ANALYZE_THINK", "false")
 
         while True:
             response = self.client.messages.create(

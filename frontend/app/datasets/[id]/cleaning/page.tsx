@@ -2,7 +2,14 @@
 
 import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
-import { ApiError, getCleaningReport, runClean, type CleaningReport } from "@/lib/api";
+import {
+  ApiError,
+  getCleaningProgress,
+  getCleaningReport,
+  runClean,
+  type CleaningProgressStep,
+  type CleaningReport,
+} from "@/lib/api";
 import { useDatasetShell } from "@/lib/dataset-context";
 
 function KeyValueBlock({ data }: { data: Record<string, unknown> }) {
@@ -35,6 +42,27 @@ export default function CleaningPage() {
   const [running, setRunning] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [liveSteps, setLiveSteps] = useState<CleaningProgressStep[]>([]);
+
+  // While a run is in flight, poll the backend for steps applied so far.
+  useEffect(() => {
+    if (!running) return;
+    let cancelled = false;
+    const tick = async () => {
+      try {
+        const p = await getCleaningProgress(datasetId);
+        if (!cancelled) setLiveSteps(p.steps);
+      } catch {
+        /* progress is best-effort; the run itself reports real errors */
+      }
+    };
+    tick();
+    const timer = setInterval(tick, 2000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [running, datasetId]);
 
   const isPipelineCleaning =
     pipelineStatus?.status === "running" &&
@@ -76,6 +104,7 @@ export default function CleaningPage() {
   async function handleRun() {
     setRunning(true);
     setError(null);
+    setLiveSteps([]);
     try {
       const result = await runClean(datasetId);
       setReport(result);
@@ -114,6 +143,29 @@ export default function CleaningPage() {
           </span>
         )}
       </div>
+
+      {running && (
+        <section className="flex flex-col gap-2 rounded-panel border border-hairline bg-panel p-4">
+          <h2 className="text-xs font-semibold uppercase tracking-wide text-fg-subtle">
+            Live steps
+          </h2>
+          {liveSteps.length === 0 ? (
+            <p className="text-xs text-fg-subtle">Agent is inspecting the data…</p>
+          ) : (
+            <ol className="flex flex-col gap-1">
+              {liveSteps.map((s) => (
+                <li key={s.order} className="text-xs text-fg">
+                  <span className="font-mono text-accent" data-mono>
+                    {s.order}. {s.tool}
+                    {s.column ? `(${s.column})` : ""}
+                  </span>
+                  {s.reason ? <span className="text-fg-subtle"> — {s.reason}</span> : null}
+                </li>
+              ))}
+            </ol>
+          )}
+        </section>
+      )}
 
       {error && (
         <p className="rounded-control border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger">

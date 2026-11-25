@@ -628,3 +628,28 @@ def test_clean_endpoint_leaves_original_dataset_untouched(clean_client, monkeypa
     assert get_dataset_path(dataset_id).read_bytes() == original_bytes
     # Assert a new dataset was created
     assert body["cleaned_dataset_id"] != dataset_id
+
+
+def test_clean_progress_empty_by_default(clean_client):
+    tc, _ = clean_client
+    r = tc.get("/datasets/nope/clean/progress")
+    assert r.status_code == 200
+    assert r.json() == {"running": False, "steps": []}
+
+
+def test_cleaning_agent_on_step_called_and_errors_swallowed():
+    import pandas as pd
+
+    from app.agents.cleaning import CleaningAgent
+
+    seen = []
+
+    def boom(step):
+        seen.append(step.tool)
+        raise RuntimeError("ui bug")
+
+    agent = CleaningAgent(client=object(), on_step=boom)
+    agent._prepare(pd.DataFrame({"a": [1, 1], "b": [None, 2.0]}), "d", {})
+    agent._execute_tool("remove_duplicates", {"reason": "r"})
+    assert seen == ["remove_duplicates"]
+    assert len(agent.steps) == 1

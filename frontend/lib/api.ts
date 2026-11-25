@@ -336,6 +336,20 @@ export async function runClean(datasetId: string): Promise<CleaningReport> {
   );
 }
 
+export interface CleaningProgressStep {
+  order: number;
+  tool: string;
+  column: string | null;
+  reason: string;
+}
+
+/** `GET /datasets/{id}/clean/progress` — steps applied so far in the current run. */
+export async function getCleaningProgress(
+  datasetId: string,
+): Promise<{ running: boolean; steps: CleaningProgressStep[] }> {
+  return request(`/datasets/${encodeURIComponent(datasetId)}/clean/progress`);
+}
+
 /** `GET /datasets/{id}/clean` — retrieve previously-computed cleaning report, or null when not built yet (404). */
 export async function getCleaningReport(
   datasetId: string,

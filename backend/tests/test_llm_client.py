@@ -515,3 +515,17 @@ def test_cleaning_think_env_default_off_and_override(monkeypatch):
     CleaningAgent(Client()).run(df, "d", {})
     assert seen[0]["think"] is False
     assert seen[1]["think"] is True
+
+
+def test_think_kwargs_helper(monkeypatch):
+    from app.agents._llm_client import think_kwargs
+
+    class Supports:
+        supports_think = True
+
+    monkeypatch.delenv("X_THINK", raising=False)
+    assert think_kwargs(object(), "X_THINK", "false") == {}  # non-Ollama client
+    assert think_kwargs(Supports(), "X_THINK", None) == {}  # nothing configured
+    assert think_kwargs(Supports(), "X_THINK", "false") == {"think": False}
+    monkeypatch.setenv("X_THINK", "TRUE")
+    assert think_kwargs(Supports(), "X_THINK", "false") == {"think": True}
