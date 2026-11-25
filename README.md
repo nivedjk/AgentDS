@@ -181,8 +181,11 @@ off for single-shot narration and for the agentic loops (measured, same outputs)
 | 1 Understanding | 313 s | 61 s |
 | 2 Cleaning | 208 s | 38 s |
 | 3 Visualization | 145 s | 18 s |
-| 4-7 Recommend / Train / Explain / Report | ~230 s | ~98 s |
+| 4-7 Recommend / Train / Explain / Report | 103 s¹ | 98 s |
 | **Total** | **~24 min** | **~3.6 min** |
+
+¹ Measured after the narrate fix; the pre-fix per-stage figures weren't recorded. The ~24 min total is from the
+original end-to-end run.
 
 Finished stages are cached as sidecars and reopen in <200 ms.
 
