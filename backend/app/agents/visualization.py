@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from app.agents._llm import MODEL, narrate
 from app.agents.data_understanding import _sanitize
@@ -51,6 +51,18 @@ class ChartSpec(BaseModel):
 class SelectedChart(BaseModel):
     index: int
     insight: str
+
+    @field_validator("insight", mode="before")
+    @classmethod
+    def _unwrap_insight(cls, v: Any) -> Any:
+        # qwen3 often nests the prose as {"insight": "...", "title": "..."}.
+        # Accept that instead of failing validation and paying for a full
+        # second generation (~100s on the local 8B model).
+        if isinstance(v, dict):
+            for key in ("insight", "text", "description", "summary"):
+                if isinstance(v.get(key), str):
+                    return v[key]
+        return v
 
 
 class VisualizationNarration(BaseModel):

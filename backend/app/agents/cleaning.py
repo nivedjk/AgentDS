@@ -19,14 +19,13 @@ isolation. ``CleaningAgent`` is the only stateful piece: it reassigns
 from __future__ import annotations
 
 import json
-import os
 from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ValidationError
 
-from app.agents._llm_client import get_client
+from app.agents._llm_client import get_client, think_kwargs
 from app.agents.data_understanding import _sanitize, inspect_column
 
 MODEL = "claude-sonnet-5"
@@ -532,13 +531,10 @@ class CleaningAgent:
         total_tool_call_count = 0
         forced_once = False
 
-        extra: dict[str, Any] = {}
-        if getattr(self.client, "supports_think", False):
-            # Hidden reasoning is off by default: on the 500-row churn demo it
-            # took 208s vs 39s with the same three actions and end state.
-            # Set AGENTDS_CLEAN_THINK=true to restore it.
-            think_env = os.environ.get("AGENTDS_CLEAN_THINK", "false")
-            extra["think"] = think_env.strip().lower() in ("1", "true", "yes", "on")
+        # Hidden reasoning is off by default: on the 500-row churn demo it
+        # took 208s vs 39s with the same three actions and end state.
+        # Set AGENTDS_CLEAN_THINK=true to restore it.
+        extra = think_kwargs(self.client, "AGENTDS_CLEAN_THINK", "false")
 
         while True:
             response = self.client.messages.create(

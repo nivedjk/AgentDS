@@ -280,7 +280,7 @@ class _OllamaMessages:
             "keep_alive": os.environ.get("OLLAMA_KEEP_ALIVE", DEFAULT_KEEP_ALIVE),
             "options": {
                 "temperature": OLLAMA_TEMPERATURE,
-                "num_ctx": OLLAMA_NUM_CTX,
+                "num_ctx": int(os.environ.get("OLLAMA_NUM_CTX", OLLAMA_NUM_CTX)),
                 "num_predict": max_tokens,
             },
         }
@@ -307,6 +307,17 @@ class OllamaClient:
         self.host = host or os.environ.get("OLLAMA_HOST", DEFAULT_OLLAMA_HOST)
         self.model = model or os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
         self.messages = _OllamaMessages(self.host, self.model)
+
+
+def think_kwargs(client: Any, env_name: str, default: str | None) -> dict[str, Any]:
+    """``{"think": bool}`` for Ollama clients when ``env_name`` (or ``default``)
+    says so; ``{}`` for any other client or when neither is set."""
+    if not getattr(client, "supports_think", False):
+        return {}
+    val = os.environ.get(env_name, default)
+    if val is None:
+        return {}
+    return {"think": val.strip().lower() in ("1", "true", "yes", "on")}
 
 
 def warm_up() -> None:

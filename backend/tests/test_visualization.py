@@ -648,3 +648,12 @@ def test_visualize_regenerates_understanding_when_absent(viz_client, monkeypatch
     resp = tc.post(f"/datasets/{ds}/visualize")
     assert resp.status_code == 200
     assert get_artifact(ds, "understanding") is not None
+
+
+def test_selected_chart_accepts_nested_insight_object():
+    # qwen3 frequently returns insight as {"insight": ..., "title": ...};
+    # that must validate (a failure costs a full second LLM generation).
+    from app.agents.visualization import SelectedChart
+
+    assert SelectedChart(index=1, insight={"insight": "hi", "title": "t"}).insight == "hi"
+    assert SelectedChart(index=1, insight="plain").insight == "plain"

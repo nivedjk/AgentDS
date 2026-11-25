@@ -27,7 +27,7 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ValidationError
 
-from app.agents._llm_client import get_client
+from app.agents._llm_client import get_client, think_kwargs
 
 MODEL = "claude-sonnet-5"
 MAX_TOOL_CALLS = 8
@@ -419,6 +419,8 @@ class DataUnderstandingAgent:
         tool_call_count = 0
         forced_once = False
 
+        extra = think_kwargs(self.client, "AGENTDS_ANALYZE_THINK", None)
+
         while True:
             response = self.client.messages.create(
                 model=MODEL,
@@ -426,6 +428,7 @@ class DataUnderstandingAgent:
                 system=SYSTEM_PROMPT,
                 tools=TOOL_DEFINITIONS,
                 messages=messages,
+                **extra,
             )
 
             if response.stop_reason != "tool_use":
