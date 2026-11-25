@@ -19,6 +19,7 @@ isolation. ``CleaningAgent`` is the only stateful piece: it reassigns
 from __future__ import annotations
 
 import json
+import os
 from typing import Any, Literal
 
 import numpy as np
@@ -531,6 +532,14 @@ class CleaningAgent:
         total_tool_call_count = 0
         forced_once = False
 
+        extra: dict[str, Any] = {}
+        if getattr(self.client, "supports_think", False):
+            # Hidden reasoning is off by default: on the 500-row churn demo it
+            # took 208s vs 39s with the same three actions and end state.
+            # Set AGENTDS_CLEAN_THINK=true to restore it.
+            think_env = os.environ.get("AGENTDS_CLEAN_THINK", "false")
+            extra["think"] = think_env.strip().lower() in ("1", "true", "yes", "on")
+
         while True:
             response = self.client.messages.create(
                 model=MODEL,
@@ -538,6 +547,7 @@ class CleaningAgent:
                 system=SYSTEM_PROMPT,
                 tools=TOOL_DEFINITIONS,
                 messages=messages,
+                **extra,
             )
 
             if response.stop_reason != "tool_use":
