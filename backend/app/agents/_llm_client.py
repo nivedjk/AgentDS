@@ -65,6 +65,10 @@ DEFAULT_OLLAMA_MODEL = "qwen3:8b"
 OLLAMA_TEMPERATURE = 0.7
 OLLAMA_NUM_CTX = 8192
 
+# Keep the model resident between calls so only the first request after an
+# idle period pays the cold-load cost. Override with OLLAMA_KEEP_ALIVE.
+DEFAULT_KEEP_ALIVE = "30m"
+
 _CHAT_TIMEOUT_S = 900.0
 _REACHABILITY_TIMEOUT_S = 2.0
 
@@ -256,6 +260,7 @@ class _OllamaMessages:
         tools: list[dict[str, Any]],
         messages: list[dict[str, Any]],
         tool_choice: dict[str, Any] | None = None,  # Anthropic-signature compat; ignored, see below
+        think: bool | None = None,
     ) -> LLMResponse:
         # `model` is accepted so call sites (`self.client.messages.create(model=MODEL, ...)`)
         # don't need a provider-specific branch — but it's always the caller's
@@ -272,12 +277,17 @@ class _OllamaMessages:
             "messages": _to_ollama_messages(system, messages),
             "tools": _to_ollama_tools(tools),
             "stream": False,
+            "keep_alive": os.environ.get("OLLAMA_KEEP_ALIVE", DEFAULT_KEEP_ALIVE),
             "options": {
                 "temperature": OLLAMA_TEMPERATURE,
                 "num_ctx": OLLAMA_NUM_CTX,
                 "num_predict": max_tokens,
             },
         }
+        if think is not None:
+            # qwen3 emits hidden reasoning tokens by default; single-shot
+            # narration doesn't need them and they dominate its latency.
+            payload["think"] = think
         try:
             resp = httpx.post(f"{self._host}/api/chat", json=payload, timeout=_CHAT_TIMEOUT_S)
             resp.raise_for_status()
@@ -290,7 +300,31 @@ class OllamaClient:
     """Drop-in stand-in for ``anthropic.Anthropic()``: exposes the same
     ``.messages.create(...)`` surface, backed by a local Ollama server."""
 
+    # narrate() checks this before passing the Ollama-only ``think`` kwarg.
+    supports_think = True
+
     def __init__(self, host: str | None = None, model: str | None = None):
         self.host = host or os.environ.get("OLLAMA_HOST", DEFAULT_OLLAMA_HOST)
         self.model = model or os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
         self.messages = _OllamaMessages(self.host, self.model)
+
+
+def warm_up() -> None:
+    """Best-effort: load the configured Ollama model into memory so the first
+    real request doesn't pay the cold-load cost. Never raises."""
+    if _provider() != "ollama":
+        return
+    client = OllamaClient()
+    try:
+        httpx.post(
+            f"{client.host.rstrip('/')}/api/generate",
+            json={
+                "model": client.model,
+                "prompt": "",
+                "stream": False,
+                "keep_alive": os.environ.get("OLLAMA_KEEP_ALIVE", DEFAULT_KEEP_ALIVE),
+            },
+            timeout=120.0,
+        )
+    except httpx.HTTPError:
+        pass

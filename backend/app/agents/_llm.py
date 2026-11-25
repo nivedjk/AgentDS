@@ -54,6 +54,11 @@ def narrate(
     )
     messages: list[dict[str, Any]] = [{"role": "user", "content": user}]
 
+    extra: dict[str, Any] = {}
+    if getattr(client, "supports_think", False):
+        # Single-shot narration doesn't need the model's hidden reasoning pass.
+        extra["think"] = False
+
     for _ in range(2):
         response = client.messages.create(
             model=model,
@@ -62,6 +67,7 @@ def narrate(
             tools=tools,
             tool_choice={"type": "tool", "name": tool_name},
             messages=messages,
+            **extra,
         )
         block = next(
             (b for b in response.content if getattr(b, "type", None) == "tool_use"),

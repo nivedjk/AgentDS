@@ -5,6 +5,8 @@ be added later as plain Python classes called directly from routers.
 """
 
 from dotenv import load_dotenv
+import threading
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -28,6 +30,14 @@ from app.routers import (  # noqa: E402  (must follow load_dotenv above)
 )
 
 app = FastAPI(title="AgentDS", version="0.1.0")
+
+
+@app.on_event("startup")
+def _warm_llm() -> None:
+    # Background thread: never delays or fails server startup.
+    from app.agents._llm_client import warm_up
+
+    threading.Thread(target=warm_up, daemon=True).start()
 
 app.add_middleware(
     CORSMiddleware,
