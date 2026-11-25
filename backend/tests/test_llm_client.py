@@ -345,3 +345,173 @@ def test_ollama_client_create_raises_llm_unavailable_on_connection_failure(monke
             tools=ANTHROPIC_TOOLS,
             messages=[{"role": "user", "content": "seed"}],
         )
+
+
+# ---------------------------------------------------------------------------
+# Latency plumbing: think / keep_alive / warm_up / narrate() gating
+# ---------------------------------------------------------------------------
+
+
+class _FakeResp:
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return {"message": {"content": "ok"}}
+
+
+def _capture_post(monkeypatch):
+    sent: list[dict] = []
+
+    def fake_post(url, json=None, timeout=None):
+        sent.append({"url": url, "json": json})
+        return _FakeResp()
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    return sent
+
+
+def _chat(client, **kw):
+    return client.messages.create(
+        system="s", tools=[], messages=[{"role": "user", "content": "hi"}], **kw
+    )
+
+
+def test_ollama_payload_omits_think_by_default(monkeypatch):
+    sent = _capture_post(monkeypatch)
+    _chat(OllamaClient())
+    assert "think" not in sent[0]["json"]
+
+
+def test_ollama_payload_forwards_think_false(monkeypatch):
+    sent = _capture_post(monkeypatch)
+    _chat(OllamaClient(), think=False)
+    assert sent[0]["json"]["think"] is False
+
+
+def test_ollama_payload_has_keep_alive(monkeypatch):
+    monkeypatch.delenv("OLLAMA_KEEP_ALIVE", raising=False)
+    sent = _capture_post(monkeypatch)
+    _chat(OllamaClient())
+    assert sent[0]["json"]["keep_alive"] == "30m"
+    monkeypatch.setenv("OLLAMA_KEEP_ALIVE", "5m")
+    _chat(OllamaClient())
+    assert sent[1]["json"]["keep_alive"] == "5m"
+
+
+def test_warm_up_noop_for_anthropic(monkeypatch):
+    from app.agents._llm_client import warm_up
+
+    monkeypatch.setenv("AGENTDS_LLM_PROVIDER", "anthropic")
+    sent = _capture_post(monkeypatch)
+    warm_up()
+    assert sent == []
+
+
+def test_warm_up_swallows_connection_errors(monkeypatch):
+    from app.agents._llm_client import warm_up
+
+    monkeypatch.setenv("AGENTDS_LLM_PROVIDER", "ollama")
+
+    def boom(*a, **k):
+        raise httpx.ConnectError("down")
+
+    monkeypatch.setattr(httpx, "post", boom)
+    warm_up()  # must not raise
+
+
+def test_warm_up_posts_empty_generate(monkeypatch):
+    from app.agents._llm_client import warm_up
+
+    monkeypatch.setenv("AGENTDS_LLM_PROVIDER", "ollama")
+    sent = _capture_post(monkeypatch)
+    warm_up()
+    assert sent[0]["url"].endswith("/api/generate")
+    assert sent[0]["json"]["prompt"] == ""
+
+
+class _Out(__import__("pydantic").BaseModel):
+    x: str
+
+
+class _ToolBlock:
+    type = "tool_use"
+    input = {"x": "v"}
+
+
+class _Resp:
+    content = [_ToolBlock()]
+
+
+def _narrate_with(client):
+    from app.agents._llm import narrate
+
+    return narrate(
+        client,
+        system="s",
+        user="u",
+        schema=_Out,
+        tool_name="t",
+        tool_description="d",
+        default=_Out(x="default"),
+    )
+
+
+def test_narrate_passes_think_false_only_to_supporting_clients():
+    seen: list[dict] = []
+
+    class Supports:
+        supports_think = True
+
+        class messages:
+            @staticmethod
+            def create(**kw):
+                seen.append(kw)
+                return _Resp()
+
+    class Plain:  # e.g. the real Anthropic client / test fakes: no think kwarg
+        class messages:
+            @staticmethod
+            def create(**kw):
+                seen.append(kw)
+                return _Resp()
+
+    assert _narrate_with(Supports()).x == "v"
+    assert _narrate_with(Plain()).x == "v"
+    assert seen[0]["think"] is False
+    assert "think" not in seen[1]
+
+
+def test_cleaning_think_env_default_off_and_override(monkeypatch):
+    import pandas as pd
+
+    from app.agents.cleaning import CleaningAgent
+
+    seen: list[dict] = []
+
+    class Block:
+        type = "tool_use"
+        id = "1"
+        name = "submit_cleaning_report"
+        input = {"summary": ["s"], "remaining_issues": []}
+
+    class R:
+        stop_reason = "tool_use"
+        content = [Block()]
+
+    class Client:
+        supports_think = True
+
+        class messages:
+            @staticmethod
+            def create(**kw):
+                seen.append(kw)
+                return R()
+
+    df = pd.DataFrame({"a": [1, 2]})
+    monkeypatch.delenv("AGENTDS_CLEAN_THINK", raising=False)
+    CleaningAgent(Client()).run(df, "d", {})
+    monkeypatch.setenv("AGENTDS_CLEAN_THINK", "true")
+    CleaningAgent(Client()).run(df, "d", {})
+    assert seen[0]["think"] is False
+    assert seen[1]["think"] is True
