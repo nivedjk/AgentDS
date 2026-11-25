@@ -653,3 +653,41 @@ def test_cleaning_agent_on_step_called_and_errors_swallowed():
     agent._execute_tool("remove_duplicates", {"reason": "r"})
     assert seen == ["remove_duplicates"]
     assert len(agent.steps) == 1
+
+
+@pytest.fixture
+def df_both_tails():
+    # 30 well-behaved values plus a high (10_000) and a low (-10_000) outlier,
+    # so the z-score bound (mu +/- 3 sd) catches both tails.
+    return pd.DataFrame({"v": [-10_000] + list(range(100, 130)) * 3 + [10_000]})
+
+
+def test_flag_outliers_zscore_flag_marks_both_tails(df_both_tails):
+    new_df, result = apply_flag_outliers(df_both_tails, "v", "zscore", "flag")
+    assert result["n_affected"] == 2
+    assert result["new_column"] == "v_outlier"
+    assert new_df["v_outlier"].sum() == 2
+    assert bool(new_df["v_outlier"].iloc[0]) and bool(new_df["v_outlier"].iloc[-1])
+    assert len(new_df) == len(df_both_tails)
+
+
+def test_flag_outliers_zscore_cap_clips_to_bounds(df_both_tails):
+    new_df, result = apply_flag_outliers(df_both_tails, "v", "zscore", "cap")
+    lo, hi = result["bounds"]["lower"], result["bounds"]["upper"]
+    assert new_df["v"].max() == pytest.approx(hi)
+    assert new_df["v"].min() == pytest.approx(lo)  # lower-bound cap too
+    assert len(new_df) == len(df_both_tails)
+
+
+def test_flag_outliers_iqr_remove_drops_rows(df_outlier):
+    new_df, result = apply_flag_outliers(df_outlier, "v", "iqr", "remove")
+    assert result["n_affected"] == 1
+    assert result["rows_after"] == 9
+    assert 1000 not in new_df["v"].tolist()
+
+
+def test_flag_outliers_iqr_cap_raises_low_values_to_lower_bound():
+    df = pd.DataFrame({"v": [-1000, 10, 11, 12, 13, 14, 15, 16, 17, 18]})
+    new_df, result = apply_flag_outliers(df, "v", "iqr", "cap")
+    assert new_df["v"].min() == pytest.approx(result["bounds"]["lower"])
+    assert new_df["v"].min() > -1000
