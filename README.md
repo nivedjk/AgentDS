@@ -159,12 +159,32 @@ Set in `agentds/backend/.env` (see `.env.example`):
 | `ANTHROPIC_API_KEY` | _(unset)_ | Only read when the provider is `anthropic` |
 | `OLLAMA_HOST` | `http://localhost:11434` | Only read when the provider is `ollama` |
 | `OLLAMA_MODEL` | `qwen3:8b` | Only read when the provider is `ollama` |
+| `OLLAMA_KEEP_ALIVE` | `30m` | How long Ollama keeps the model loaded between calls (the server also warms it at startup) |
+| `OLLAMA_NUM_CTX` | `8192` | Context window. `4096` is ~26% faster on a 6 GB GPU but can truncate long prompts |
+| `AGENTDS_CLEAN_THINK` | `false` | `true` re-enables qwen3's hidden reasoning in the Cleaning loop (slower) |
+| `AGENTDS_ANALYZE_THINK` | `false` | Same, for Module 1 `/analyze` |
 
 Frontend: `agentds/frontend/.env.local` → `NEXT_PUBLIC_API_BASE_URL`
 (default `http://localhost:8000`).
 
 Full per-module details and error semantics live in
 [`backend/README.md`](backend/README.md).
+
+### Performance (local `qwen3:8b`, 6 GB laptop GPU)
+
+qwen3 spends most of its time on hidden reasoning tokens; the pipeline turns that
+off for single-shot narration and for the agentic loops (measured, same outputs).
+500-row churn demo, all 7 stages end to end:
+
+| Stage | Before | After |
+|-------|-------:|------:|
+| 1 Understanding | 313 s | 61 s |
+| 2 Cleaning | 208 s | 38 s |
+| 3 Visualization | 145 s | 18 s |
+| 4-7 Recommend / Train / Explain / Report | ~230 s | ~98 s |
+| **Total** | **~24 min** | **~3.6 min** |
+
+Finished stages are cached as sidecars and reopen in <200 ms.
 
 ## Project structure
 
