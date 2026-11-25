@@ -348,6 +348,9 @@ PROSE = {
 @pytest.fixture(autouse=True)
 def _data_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTDS_DATA_DIR", str(tmp_path / "uploads"))
+    from app.agents.report import _PROSE_CACHE
+
+    _PROSE_CACHE.clear()
 
 
 def test_run_report_with_only_understanding_marks_rest_not_run():
@@ -550,3 +553,34 @@ def test_get_report_works_without_api_key(report_client, monkeypatch):
     _sa(ds, "final", fr.model_dump())
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     assert tc.get(f"/datasets/{ds}/report").status_code == 200
+
+
+def test_run_report_prose_cached_for_identical_inputs():
+    save_artifact("ds-c", "understanding", FAKE_UNDERSTANDING)
+    c1 = FakeAnthropicClient([_response([_tool_use_block("submit_report_prose", PROSE)])])
+    r1 = run_report("ds-c", client=c1)
+    c2 = FakeAnthropicClient([])  # any LLM call would raise (empty responses)
+    r2 = run_report("ds-c", client=c2)
+    assert len(c1.calls) == 1 and len(c2.calls) == 0
+    assert r2.executive_summary == r1.executive_summary == PROSE["executive_summary"]
+
+
+def test_run_report_prose_cache_invalidated_when_inputs_change():
+    save_artifact("ds-d", "understanding", FAKE_UNDERSTANDING)
+    c1 = FakeAnthropicClient([_response([_tool_use_block("submit_report_prose", PROSE)])])
+    run_report("ds-d", client=c1)
+    save_artifact("ds-d", "cleaning", FAKE_CLEANING)  # digest changes
+    c2 = FakeAnthropicClient([_response([_tool_use_block("submit_report_prose", PROSE)])])
+    run_report("ds-d", client=c2)
+    assert len(c2.calls) == 1
+
+
+def test_run_report_fallback_prose_is_not_cached():
+    save_artifact("ds-e", "understanding", FAKE_UNDERSTANDING)
+    # No tool call -> narrate() returns the deterministic default.
+    c1 = FakeAnthropicClient([_response([])])
+    run_report("ds-e", client=c1)
+    c2 = FakeAnthropicClient([_response([_tool_use_block("submit_report_prose", PROSE)])])
+    r2 = run_report("ds-e", client=c2)
+    assert len(c2.calls) == 1
+    assert r2.executive_summary == PROSE["executive_summary"]

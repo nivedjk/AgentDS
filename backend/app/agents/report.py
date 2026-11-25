@@ -641,6 +641,20 @@ _REPORT_TOOL_DESCRIPTION = (
 )
 
 
+# Narration cache keyed by a hash of the exact LLM inputs (system prompt +
+# digest). Re-running the report with unchanged upstream artifacts then skips
+# the ~40-70s LLM call. In-process only; only real model output is cached,
+# never the deterministic fallback, so a failed call is retried next time.
+_PROSE_CACHE: dict[str, Any] = {}
+_PROSE_CACHE_MAX = 64
+
+
+def _prose_cache_key(user: str) -> str:
+    import hashlib
+
+    return hashlib.sha256((REPORT_SYSTEM + "\x00" + user).encode()).hexdigest()
+
+
 def run_report(dataset_id: str, client: Any | None = None) -> FinalReport:
     """Gather every sidecar, render deterministic sections, and add one narration pass."""
     artifacts = {k: get_artifact(dataset_id, k) for k in UPSTREAM_KINDS}
@@ -670,19 +684,29 @@ def run_report(dataset_id: str, client: Any | None = None) -> FinalReport:
     if client is None:
         prose = default
     else:
-        try:
-            prose = narrate(
-                client,
-                system=REPORT_SYSTEM,
-                user=json.dumps(digest, indent=2, default=str),
-                schema=ReportNarration,
-                tool_name="submit_report_prose",
-                tool_description=_REPORT_TOOL_DESCRIPTION,
-                default=default,
-                max_tokens=2048,
-            )
-        except Exception:  # noqa: BLE001 - narration is never fatal
-            prose = default
+        user = json.dumps(digest, indent=2, default=str)
+        key = _prose_cache_key(user)
+        cached = _PROSE_CACHE.get(key)
+        if cached is not None:
+            prose = cached
+        else:
+            try:
+                prose = narrate(
+                    client,
+                    system=REPORT_SYSTEM,
+                    user=user,
+                    schema=ReportNarration,
+                    tool_name="submit_report_prose",
+                    tool_description=_REPORT_TOOL_DESCRIPTION,
+                    default=default,
+                    max_tokens=2048,
+                )
+            except Exception:  # noqa: BLE001 - narration is never fatal
+                prose = default
+            if prose is not default and prose != default:
+                if len(_PROSE_CACHE) >= _PROSE_CACHE_MAX:
+                    _PROSE_CACHE.pop(next(iter(_PROSE_CACHE)))
+                _PROSE_CACHE[key] = prose
 
     exec_section = ReportSection(
         key="executive_summary", title="Executive Summary",
