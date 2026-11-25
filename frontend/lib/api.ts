@@ -336,6 +336,13 @@ export async function runClean(datasetId: string): Promise<CleaningReport> {
   );
 }
 
+/** `GET /datasets/{id}/timings` — seconds the last run of each stage took, keyed by stage kind. */
+export async function getTimings(datasetId: string): Promise<Record<string, number>> {
+  return request<Record<string, number>>(
+    `/datasets/${encodeURIComponent(datasetId)}/timings`,
+  );
+}
+
 export interface CleaningProgressStep {
   order: number;
   tool: string;

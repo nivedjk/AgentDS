@@ -8,6 +8,7 @@ import {
   getArtifactsStatus,
   getPipelineStatus,
   getReportBuilt,
+  getTimings,
   listDatasets,
   startPipelineRun,
   subscribePipelineEvents,
@@ -19,6 +20,13 @@ import { PIPELINE_STAGES } from "@/lib/pipeline";
 import { DatasetShellContext, type DatasetShellState } from "@/lib/dataset-context";
 import { StatusBadge } from "@/components/StatusBadge";
 import { PipelineProgress } from "@/components/PipelineProgress";
+
+function formatDuration(seconds: number): string {
+  if (seconds < 1) return "<1s";
+  if (seconds < 100) return `${Math.round(seconds)}s`;
+  const m = Math.floor(seconds / 60);
+  return `${m}m ${Math.round(seconds - m * 60)}s`;
+}
 
 export default function DatasetLayout({
   children,
@@ -35,6 +43,7 @@ export default function DatasetLayout({
   const [reportBuilt, setReportBuilt] = useState(false);
   const [pipelineStatus, setPipelineStatus] = useState<PipelineStatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [timings, setTimings] = useState<Record<string, number>>({});
   const [error, setError] = useState<string | null>(null);
 
   const refreshArtifacts = useCallback(async () => {
@@ -65,6 +74,20 @@ export default function DatasetLayout({
       setError(err instanceof ApiError ? err.detail : String(err));
     }
   }, [datasetId, refreshArtifacts]);
+
+  // Per-stage run durations for the sidebar badges; re-fetched whenever the set
+  // of finished stages changes (a stage just completed => a new timing exists).
+  useEffect(() => {
+    let cancelled = false;
+    getTimings(datasetId)
+      .then((t) => {
+        if (!cancelled) setTimings(t);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [datasetId, present, reportBuilt]);
 
   useEffect(() => {
     let cancelled = false;
@@ -263,6 +286,9 @@ export default function DatasetLayout({
                   <span className="truncate">{stage.label}</span>
                   <StatusBadge variant={badgeVariant}>
                     {badgeText}
+                    {badgeVariant === "done" && timings[stage.kind] != null
+                      ? ` · ${formatDuration(timings[stage.kind])}`
+                      : ""}
                   </StatusBadge>
                 </Link>
               );

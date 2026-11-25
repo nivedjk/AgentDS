@@ -6,6 +6,7 @@ be added later as plain Python classes called directly from routers.
 
 from dotenv import load_dotenv
 import threading
+import time
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -24,6 +25,7 @@ from app.routers import (  # noqa: E402  (must follow load_dotenv above)
     recommend,
     report,
     status,
+    timings,
     train,
     visualize,
     whatif,
@@ -58,6 +60,24 @@ app.include_router(explain.router)
 app.include_router(report.router)
 app.include_router(status.router)
 app.include_router(whatif.router)
+app.include_router(timings.router)
+
+
+@app.middleware("http")
+async def _time_stage_runs(request, call_next):
+    """Record how long each stage POST took (for the UI's "ran in N s" badge)."""
+    if request.method != "POST":
+        return await call_next(request)
+    m = timings.STAGE_POST_RE.match(request.url.path)
+    if not m:
+        return await call_next(request)
+    start = time.perf_counter()
+    response = await call_next(request)
+    if response.status_code < 400:
+        timings.record_timing(
+            m["id"], timings.STAGE_BY_PATH[m["stage"]], time.perf_counter() - start
+        )
+    return response
 
 
 @app.get("/")
