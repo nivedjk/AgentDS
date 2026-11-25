@@ -1041,7 +1041,8 @@ def run_visualization(
     system = (
         "You are a data-visualization narrator. Pick the most insightful charts from a fixed candidate set, "
         "order them best-first, drop redundant/uninformative ones, keep at most N. Do not invent charts or numbers; "
-        "refer to charts only by their integer index."
+        "refer to charts only by their integer index. Be concise: each insight at most 20 words, "
+        "the overall narrative at most 60 words (output length dominates latency)."
     )
 
     user_payload = {
