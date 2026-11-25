@@ -284,12 +284,24 @@ export default function DatasetLayout({
                   }`}
                 >
                   <span className="truncate">{stage.label}</span>
+                  <span
+                    className="shrink-0"
+                    title={
+                      badgeVariant === "done" && timings[stage.kind] != null
+                        ? `Last run took ${formatDuration(timings[stage.kind])}`
+                        : undefined
+                    }
+                  >
                   <StatusBadge variant={badgeVariant}>
-                    {badgeText}
-                    {badgeVariant === "done" && timings[stage.kind] != null
-                      ? ` · ${formatDuration(timings[stage.kind])}`
-                      : ""}
+                    {badgeVariant === "done" && timings[stage.kind] != null ? (
+                      <span className="whitespace-nowrap normal-case">
+                        {formatDuration(timings[stage.kind])}
+                      </span>
+                    ) : (
+                      badgeText
+                    )}
                   </StatusBadge>
+                  </span>
                 </Link>
               );
             })}
