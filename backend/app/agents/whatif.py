@@ -213,7 +213,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "hypothesis is not executable) in action_taken, and explain the "
             "outcome in narrative. The baseline and new metrics are filled "
             "in automatically from the real tool results - do not restate "
-            "numbers you did not get from a tool result."
+            "numbers you did not get from a tool result. Get the direction "
+            "right: for mae and rmse lower is better, for every other metric "
+            "higher is better - never call a worse score an improvement. "
+            "Keep narrative to at most two sentences (about 50 words)."
         ),
         "input_schema": SubmitWhatIfInput.model_json_schema(),
     },

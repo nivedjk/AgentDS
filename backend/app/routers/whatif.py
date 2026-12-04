@@ -64,6 +64,15 @@ def whatif_endpoint(dataset_id: str, body: WhatIfRequest) -> WhatIfResult:
         raise HTTPException(status_code=503, detail=str(exc))
 
     df = load_dataframe(dataset_id)  # raises HTTPException(404) if missing
+    cleaning = get_cleaning_report(dataset_id)
+    # Spec section 3: the working frame is the cleaned dataset when one exists,
+    # else the original - the same fallback /train and /explain use. Module 5
+    # trained on that frame, so the raw upload would break baseline scoring.
+    if cleaning and cleaning.get("cleaned_dataset_id"):
+        try:
+            df = load_dataframe(cleaning["cleaned_dataset_id"])
+        except HTTPException:
+            pass  # cleaned file gone - fall back to the original
     training = get_artifact(dataset_id, "training")
     if training is None:
         raise HTTPException(
@@ -71,7 +80,6 @@ def whatif_endpoint(dataset_id: str, body: WhatIfRequest) -> WhatIfResult:
             detail=f"No training report for dataset {dataset_id!r}; run /train first.",
         )
     understanding = get_report(dataset_id) or {}
-    cleaning = get_cleaning_report(dataset_id)
     recommendation = get_artifact(dataset_id, "recommendation")
 
     agent = WhatIfAgent(client=get_client())

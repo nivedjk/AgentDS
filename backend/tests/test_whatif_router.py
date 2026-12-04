@@ -164,3 +164,38 @@ def test_post_whatif_422_when_agent_run_raises_validation_error(monkeypatch):
     resp = tc.post(f"/datasets/{dataset_id}/whatif", json={"hypothesis": "x"})
     assert resp.status_code == 422
     assert "problem_type" in resp.json()["detail"]
+
+
+def test_post_whatif_runs_on_cleaned_frame_when_one_exists(monkeypatch):
+    # Spec section 3: the working frame is the cleaned dataset when one exists,
+    # else the original. Module 5 trained on the cleaned frame, so handing the
+    # agent the raw upload breaks baseline scoring (string categories reach a
+    # numeric imputer) - this was a live 500 on the demo dataset.
+    from app.agents.whatif import WhatIfResult
+
+    raw = pd.DataFrame({"plan": ["Basic", "Pro"] * 20, "tenure": list(range(40)), "churned": [0, 1] * 20})
+    dataset_id = save_dataset("d.csv", raw.to_csv(index=False).encode())
+    cleaned = raw.assign(plan=(raw["plan"] == "Pro").astype(int))
+    cleaned_id = save_dataset("d.cleaned.csv", cleaned.to_csv(index=False).encode())
+    save_artifact(dataset_id, "cleaning", {"cleaned_dataset_id": cleaned_id, "steps": []})
+    save_artifact(dataset_id, "training", {
+        "best_model": "logistic_regression", "best_score": 0.6, "primary_metric": "f1_macro",
+        "target": "churned", "problem_type": "classification",
+        "feature_columns": ["plan", "tenure"], "stratified": True, "candidates": [],
+    })
+
+    seen = {}
+
+    def fake_run(self, df, dataset_id, hypothesis, understanding, cleaning, training, recommendation):
+        seen["plan_numeric"] = pd.api.types.is_numeric_dtype(df["plan"])
+        return WhatIfResult(
+            dataset_id=dataset_id, problem_type="classification", target="churned",
+            hypothesis=hypothesis, executed=False, action_taken="not executable", narrative="",
+        )
+
+    monkeypatch.setattr("app.agents.whatif.WhatIfAgent.run", fake_run)
+    monkeypatch.setattr("app.agents._llm_client.check_llm_available", lambda: None)
+
+    resp = TestClient(app).post(f"/datasets/{dataset_id}/whatif", json={"hypothesis": "x"})
+    assert resp.status_code == 200
+    assert seen["plan_numeric"], "agent was handed the raw upload, not the cleaned frame"
