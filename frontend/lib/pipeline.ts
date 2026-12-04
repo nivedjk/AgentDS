@@ -3,8 +3,9 @@ import type { PipelineKind } from "@/lib/api";
 /** The 7 real pipeline stages, in order, for the dataset sidebar nav.
  * "report" deliberately has no matching `PipelineKind` — it isn't one of
  * the backend's upstream artifact kinds (it's assembled FROM them), so its
- * status is derived separately via `getReportBuilt()`. There is no 8th
- * "whatif" entry here — Module 8 does not exist. */
+ * status is derived separately via `getReportBuilt()`. Module 8 (What-If)
+ * is deliberately not a stage here: it runs on demand after training, from
+ * its own page (`/datasets/[id]/whatif`, linked in the sidebar). */
 export interface PipelineStage {
   slug: string;
   kind: PipelineKind | "report";

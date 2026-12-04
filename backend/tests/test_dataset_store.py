@@ -140,3 +140,17 @@ def test_list_datasets_excludes_sidecars_and_models():
 
     entries = list_datasets()
     assert [e["dataset_id"] for e in entries] == [ds_id]
+
+
+def test_list_datasets_hides_pipeline_derived_copies_by_default():
+    # Cleaning saves "{id}_cleaned.csv" and What-If saves "{id}_whatif.csv"
+    # as new datasets; they cluttered the home-page picker (89 entries on the
+    # demo machine). A user upload that merely ends in "_cleaned.csv" stays.
+    upload = save_dataset("churn.csv", b"a,b\n1,2\n")
+    save_dataset(f"{upload}_cleaned.csv", b"a,b\n1,2\n")
+    save_dataset(f"{upload}_whatif.csv", b"a,b\n1,2\n")
+    own = save_dataset("my_cleaned.csv", b"a,b\n1,2\n")
+
+    shown = {e["dataset_id"] for e in list_datasets()}
+    assert shown == {upload, own}
+    assert len(list_datasets(include_derived=True)) == 4

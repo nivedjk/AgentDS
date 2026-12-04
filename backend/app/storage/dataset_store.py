@@ -5,6 +5,7 @@ configurable data directory and are addressed by a generated UUID.
 """
 
 import json
+import re
 import os
 import uuid
 from datetime import datetime, timezone
@@ -47,9 +48,18 @@ def save_dataset(filename: str, content: bytes) -> str:
     return dataset_id
 
 
-def list_datasets() -> list[dict]:
-    """List every stored dataset (original uploads and derived ones, e.g.
-    Module 2's ``{id}_cleaned.csv``), newest first.
+# Copies the pipeline itself saves as new datasets: Module 2's cleaned frame
+# and Module 8's What-If working frames. Matched on the full "<uuid>_<kind>.csv"
+# name so a user upload that merely ends in "_cleaned.csv" is still listed.
+_DERIVED_FILENAME = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}_(cleaned|whatif)\.csv$"
+)
+
+
+def list_datasets(include_derived: bool = False) -> list[dict]:
+    """List stored datasets, newest first. By default only real uploads:
+    pipeline-derived copies (``{id}_cleaned.csv``, ``{id}_whatif.csv``) are
+    hidden unless ``include_derived`` is true.
 
     Each entry is ``{"dataset_id", "filename", "uploaded_at"}``. A data file
     with no ``.meta.json`` (only possible if it predates this sidecar) falls
@@ -72,6 +82,8 @@ def list_datasets() -> list[dict]:
         else:
             filename = path.name
             uploaded_at = None
+        if not include_derived and _DERIVED_FILENAME.match(filename):
+            continue
         entries.append(
             {"dataset_id": dataset_id, "filename": filename, "uploaded_at": uploaded_at}
         )

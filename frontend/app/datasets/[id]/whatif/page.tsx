@@ -13,6 +13,16 @@ export default function WhatIfPage() {
   const [running, setRunning] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [elapsed, setElapsed] = useState(0);
+
+  // A hypothesis really re-runs cleaning/training, so it takes 1-3 minutes
+  // on a local model: show a ticking clock so the wait reads as work, not a hang.
+  useEffect(() => {
+    if (!running) return;
+    const started = Date.now();
+    const timer = setInterval(() => setElapsed(Math.floor((Date.now() - started) / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, [running]);
 
   useEffect(() => {
     let cancelled = false;
@@ -35,6 +45,7 @@ export default function WhatIfPage() {
 
   async function handleSubmit() {
     if (!hypothesis.trim()) return;
+    setElapsed(0);
     setRunning(true);
     setError(null);
     try {
@@ -78,6 +89,17 @@ export default function WhatIfPage() {
         </button>
       </div>
 
+      {running && (
+        <p className="text-sm text-fg-muted" role="status" aria-live="polite">
+          Running for real: reading the pipeline, then re-running cleaning or
+          retraining if the hypothesis calls for it…{" "}
+          <span className="font-mono text-fg" data-mono>
+            {elapsed}s
+          </span>
+          <span className="text-fg-subtle"> (usually 1–3 min on the local model)</span>
+        </p>
+      )}
+
       {error && (
         <p className="rounded-control border border-danger/30 bg-danger-surface px-3 py-2 text-xs text-danger">
           {error}
@@ -97,13 +119,15 @@ export default function WhatIfPage() {
           <p className="text-sm text-fg-muted">{result.action_taken}</p>
           {result.executed && (
             <div className="flex items-baseline gap-3 font-mono text-sm" data-mono>
-              <span className="text-fg-subtle">{result.baseline_metric}</span>
+              <span className="text-fg-subtle">{fmt(result.baseline_metric)}</span>
               <span className="text-fg-subtle">→</span>
-              <span className="text-fg">{result.new_metric}</span>
-              <span className={(result.delta ?? 0) >= 0 ? "text-ok" : "text-danger"}>
-                ({(result.delta ?? 0) >= 0 ? "+" : ""}
-                {result.delta})
-              </span>
+              <span className="text-fg">{fmt(result.new_metric)}</span>
+              {result.delta != null && (
+                <span className={result.delta >= 0 ? "text-ok" : "text-danger"}>
+                  ({result.delta >= 0 ? "+" : ""}
+                  {fmt(result.delta)})
+                </span>
+              )}
             </div>
           )}
           {result.narrative && (
@@ -115,4 +139,9 @@ export default function WhatIfPage() {
       )}
     </div>
   );
+}
+
+/** Metrics arrive as raw floats (e.g. -0.025661999999999963); show 3 decimals. */
+function fmt(v: number | null | undefined): string {
+  return v == null ? "—" : v.toFixed(3);
 }

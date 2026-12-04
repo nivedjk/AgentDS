@@ -29,7 +29,8 @@ async def upload_dataset(file: UploadFile = File(...)) -> dict[str, str]:
 
 
 @router.get("")
-def get_datasets() -> list[dict]:
-    """Every stored dataset (uploads and derived ones, e.g. cleaned copies),
-    newest first. Used by the frontend's dataset picker. No key required."""
-    return list_datasets()
+def get_datasets(include_derived: bool = False) -> list[dict]:
+    """Stored datasets, newest first. Used by the frontend's dataset picker.
+    Pipeline-derived copies (cleaned / What-If) are hidden unless
+    ``?include_derived=true``. No key required."""
+    return list_datasets(include_derived=include_derived)

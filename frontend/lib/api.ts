@@ -10,11 +10,12 @@
 export const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
-/** Real pipeline stage kinds the backend's `/artifacts` endpoint can report
- * on today. The backend's own `UPSTREAM_KINDS` list also carries an 8th
- * entry, `"whatif"`, reserved for a future Module 8 that is NOT built yet —
- * it must never surface in the UI. Everything in this file that touches
- * artifact kinds works from this filtered list, not the raw response. */
+/** The 7 sequential pipeline stage kinds the backend's `/artifacts` endpoint
+ * reports on. The backend's `UPSTREAM_KINDS` also carries an 8th entry,
+ * `"whatif"` (Module 8), which is on-demand rather than a pipeline stage, so
+ * it is kept out of stage progress here and has its own page and API calls
+ * (`runWhatIf` / `getWhatIf` below). Everything in this file that touches
+ * pipeline stage kinds works from this filtered list, not the raw response. */
 export const PIPELINE_KINDS = [
   "understanding",
   "cleaning",
@@ -96,9 +97,9 @@ export async function uploadDataset(file: File): Promise<UploadResponse> {
   });
 }
 
-/** `GET /datasets/{id}/artifacts` — which of the 7 real pipeline sidecars
- * exist for a dataset. Filters the backend's reserved `"whatif"` entry out
- * of both `present` and `missing` before returning. */
+/** `GET /datasets/{id}/artifacts` — which of the 7 pipeline sidecars exist
+ * for a dataset. Filters out the on-demand `"whatif"` entry (not a stage)
+ * from both `present` and `missing` before returning. */
 export async function getArtifactsStatus(
   datasetId: string,
 ): Promise<ArtifactsStatus> {
