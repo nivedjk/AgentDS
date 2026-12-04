@@ -630,10 +630,13 @@ REPORT_SYSTEM = (
     "(row/column counts, model names, metrics, feature names). Write only "
     "prose that restates or lightly interprets those facts - never invent a "
     "number, name, or claim that is not present in the digest. Return an "
-    "executive_summary (2-4 sentences), one short section_intros paragraph per "
+    "executive_summary (2-3 sentences, at most 60 words), one section_intros "
+    "sentence (at most 25 words) per "
     "listed section key (omit or leave empty for a section whose module is in "
-    "modules_missing), and a conclusion (2-4 sentences) noting limitations for "
-    "any missing modules."
+    "modules_missing), and a conclusion (at most 2 sentences) stating the best "
+    "model's result and one real limitation from the digest (e.g. dataset "
+    "size). Mention missing modules only if modules_missing is non-empty - "
+    "never claim a module is missing when it is not."
 )
 _REPORT_TOOL_DESCRIPTION = (
     "Submit the report prose: executive_summary, section_intros (one per section "

@@ -295,7 +295,10 @@ _SYSTEM = (
     "You recommend candidate models for a tabular machine-learning problem. "
     "You only choose model names from the catalog you are given, and you only "
     "write prose. You never invent or change hyperparameters, never produce "
-    "metric numbers, and never claim any model has been trained or evaluated."
+    "metric numbers, and never claim any model has been trained or evaluated. "
+    "Be concise (output length dominates latency): each model rationale one "
+    "sentence (at most 25 words), preprocessing and overall reasoning at most "
+    "40 words each."
 )
 
 

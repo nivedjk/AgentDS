@@ -320,7 +320,9 @@ SYSTEM_PROMPT = (
     "over-clean: a tidy dataset may need only a few actions. Never drop the "
     "target column. When done, call submit_cleaning_report with a list "
     "summarising what you did and why it mattered, plus any issues you "
-    "deliberately left unaddressed."
+    "deliberately left unaddressed. Be concise (output length dominates "
+    "latency): each `reason` one short sentence (at most 15 words), each "
+    "summary item at most 20 words."
 )
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [

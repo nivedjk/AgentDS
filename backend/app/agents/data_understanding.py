@@ -41,7 +41,9 @@ SYSTEM_PROMPT = (
     "hygiene, check duplicates and correlations before concluding, unless "
     "you have good reason to skip them. Ground every specific number in a "
     "tool result — never state a statistic you haven't actually retrieved. "
-    "When confident, call submit_report with your conclusions."
+    "When confident, call submit_report with your conclusions. Be concise "
+    "(output length dominates latency): every prose field in submit_report "
+    "at most two short sentences."
 )
 
 
